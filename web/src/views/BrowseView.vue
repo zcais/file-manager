@@ -114,17 +114,17 @@ function startEdit() {
 }
 
 type BrowseNode = {
-  frn: number
-  parent: number
+  frn: string // >2^53，字符串承载
+  parent: string
   label: string
   isDir: boolean
   size: number
   mtime: number
-  items?: number | null // 目录直接子项数（当前列表内存计数）
+  items?: number | null // 目录直接子项数（后端聚合）
 }
 
 /* ---------- 卷与目录导航 ---------- */
-const currentFrn = ref(0) // 0 = 卷根
+const currentFrn = ref('0') // '0' = 卷根
 const volumeRoot = ref('D:')
 const rows = ref<BrowseNode[]>([])
 const loading = ref(false)
@@ -162,16 +162,16 @@ const filteredRows = computed(() =>
 const itemCount = computed(() => `${filteredRows.value.length} 项`)
 
 /* ---------- 目录树：盘符节点 + 懒加载子目录 ---------- */
-type TreeNode = { label: string; frn: number; path: string; leaf?: boolean; children?: TreeNode[] }
+type TreeNode = { label: string; frn: string; path: string; leaf?: boolean; children?: TreeNode[] }
 const tree = ref<TreeNode[]>([
-  { label: 'C:（系统）', frn: -1, path: 'C:\\', leaf: false },
-  { label: 'D:（工作盘）', frn: 0, path: 'D:\\', leaf: false },
-  { label: 'E:（资料盘）', frn: -1, path: 'E:\\', leaf: false },
+  { label: 'C:（系统）', frn: '-1', path: 'C:\\', leaf: false },
+  { label: 'D:（工作盘）', frn: '0', path: 'D:\\', leaf: false },
+  { label: 'E:（资料盘）', frn: '-1', path: 'E:\\', leaf: false },
 ])
 
 function loadTreeNode(node: TreeNode, resolve: (children: TreeNode[]) => void) {
   // 仅当前索引卷（D:）有数据；其余盘符提示未索引
-  if (node.frn === -1) {
+  if (node.frn === '-1') {
     ElMessage.info(`${node.label} 未建索引（当前仅 D: 卷已索引）`)
     resolve([])
     return
@@ -194,9 +194,9 @@ function loadTreeNode(node: TreeNode, resolve: (children: TreeNode[]) => void) {
 }
 
 function onTreeNode(node: TreeNode) {
-  if (node.frn < 0) return
+  if (node.frn === '-1') return
   currentFrn.value = node.frn
-  if (node.frn === 0) {
+  if (node.frn === '0') {
     segments.value = []
   } else {
     // 面包屑整链重建代价高，先以「卷根 + 叶」两级呈现；层级随导航自然生长
@@ -208,7 +208,7 @@ function onTreeNode(node: TreeNode) {
 }
 
 /* ---------- 面包屑：FRN 链动态回溯 ---------- */
-const segments = ref<{ frn: number; label: string }[]>([])
+const segments = ref<{ frn: string; label: string }[]>([])
 const crumbSegments = computed(() => [volumeRoot.value + '\\', ...segments.value.map((s) => s.label)])
 
 function goToLevel(i: number) {
@@ -253,8 +253,8 @@ async function openPath() {
     }
     const last = chain[chain.length - 1]
     currentFrn.value = last.frn
-    // 卷根（frn=0）清空链；否则整链填充（含每一级，面包屑完整可回跳）
-    segments.value = chain.filter((c) => c.frn !== 0).map((c) => ({ frn: c.frn, label: c.name }))
+    // 卷根（frn='0'）清空链；否则整链填充（含每一级，面包屑完整可回跳）
+    segments.value = chain.filter((c) => c.frn !== '0').map((c) => ({ frn: c.frn, label: c.name }))
     volumeRoot.value = (p.split(/[\\/]/)[0] || 'D:').toUpperCase()
     pathInput.value = currentPath()
     await loadChildren()

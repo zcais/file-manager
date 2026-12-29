@@ -135,8 +135,8 @@ impl MemoryIndex {
                 total.fetch_add(1, Ordering::Relaxed);
                 if quota.fetch_sub(1, Ordering::Relaxed) > 0 {
                     hits.lock().unwrap().push(Hit {
-                        frn: e.frn,
-                        parent: e.parent,
+                        frn: e.frn.to_string(),
+                        parent: e.parent.to_string(),
                         name: name.to_string(),
                         is_dir: e.is_dir,
                         path: None,
@@ -162,8 +162,9 @@ struct AppState {
 
 #[derive(Clone, Serialize)]
 struct Hit {
-    frn: u64,
-    parent: u64,
+    // frn/parent 字符串化（>2^53 精度问题，同 ChildRow）
+    frn: String,
+    parent: String,
     name: String,
     is_dir: bool,
     path: Option<String>,
@@ -187,12 +188,14 @@ fn search_files(
         let st = guard.as_ref();
         let prefix: String = format!("{}:\\", volume.trim_end_matches(['\\', ':']));
         for h in hits.iter_mut() {
+            // frn 已字符串化（>2^53 精度），Rust 侧 parse 回 u64 补 path/size/mtime
+            let frn = h.frn.parse::<u64>().unwrap_or(0);
             h.path = idx
-                .path_of(h.frn)
+                .path_of(frn)
                 .map(|p| prefix.clone() + &p);
             // size/mtime 从 SQLite 补（200 行 × 主键查询，毫秒级）
             if let Some(st) = st {
-                if let Ok(Some(row)) = st.get(h.frn) {
+                if let Ok(Some(row)) = st.get(frn) {
                     h.size = row.size;
                     h.mtime = row.mtime;
                 }
@@ -204,8 +207,10 @@ fn search_files(
 
 #[derive(Serialize)]
 struct ChildRow {
-    frn: u64,
-    parent: u64,
+    // 合成 FRN 带 0x8000_0000_0000_0000 高位，超 JS Number 安全整数（2^53）——
+    // JSON number 传输会精度丢失导致子项查询变形（「目录显示空」真凶），一律字符串化
+    frn: String,
+    parent: String,
     name: String,
     is_dir: bool,
     size: u64,
@@ -214,15 +219,16 @@ struct ChildRow {
 }
 
 #[tauri::command]
-fn list_children(state: State<'_, AppState>, parent_frn: u64) -> Result<Vec<ChildRow>, String> {
+fn list_children(state: State<'_, AppState>, parent_frn: String) -> Result<Vec<ChildRow>, String> {
+    let pf = parent_frn.parse::<u64>().map_err(|_| format!("非法 FRN：{parent_frn}"))?;
     let guard = state.store.lock().unwrap();
     let st = guard.as_ref().ok_or("索引库未就绪")?;
-    st.list_children_counts(parent_frn)
+    st.list_children_counts(pf)
         .map(|rows| {
             rows.into_iter()
                 .map(|(r, cnt)| ChildRow {
-                    frn: r.frn,
-                    parent: r.parent_frn,
+                    frn: r.frn.to_string(),
+                    parent: r.parent_frn.to_string(),
                     name: r.name,
                     is_dir: r.is_dir,
                     size: r.size,
@@ -235,28 +241,30 @@ fn list_children(state: State<'_, AppState>, parent_frn: u64) -> Result<Vec<Chil
 }
 
 #[tauri::command]
-fn path_of(state: State<'_, AppState>, frn: u64) -> Result<String, String> {
+fn path_of(state: State<'_, AppState>, frn: String) -> Result<String, String> {
+    let f = frn.parse::<u64>().map_err(|_| format!("非法 FRN：{frn}"))?;
     state
         .idx
         .read()
         .unwrap()
-        .path_of(frn)
+        .path_of(f)
         .ok_or_else(|| format!("FRN {frn} 不在内存索引中"))
 }
 
 #[tauri::command]
-fn resolve_path(state: State<'_, AppState>, path: String) -> Result<u64, String> {
+fn resolve_path(state: State<'_, AppState>, path: String) -> Result<String, String> {
     let volume = state.volume.lock().unwrap().clone();
     let store = state.store.lock().unwrap();
     let st = store.as_ref().ok_or("索引库未就绪（请先建库）")?;
     st.frn_by_path(&volume, &path)
         .map_err(|e| format!("路径查询失败：{e}"))?
+        .map(|f| f.to_string())
         .ok_or_else(|| format!("路径不在索引中：{path}（是否已建库？目录是否存在？）"))
 }
 
 #[derive(Serialize)]
 struct PathChainSeg {
-    frn: u64,
+    frn: String,
     name: String,
 }
 
@@ -274,7 +282,7 @@ fn resolve_path_chain(state: State<'_, AppState>, path: String) -> Result<Vec<Pa
     }
     Ok(chain
         .into_iter()
-        .map(|s| PathChainSeg { frn: s.frn, name: s.name })
+        .map(|s| PathChainSeg { frn: s.frn.to_string(), name: s.name })
         .collect())
 }
 
