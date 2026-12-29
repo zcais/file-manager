@@ -12,25 +12,25 @@
     </div>
 
     <div class="flex-1 flex flex-col min-w-0 p-4 gap-3">
-      <!-- 面包屑动态层级可点回跳 + 复制/粘贴路径 -->
+      <!-- 资源管理器式路径条：段可点（跳任意级）；右侧按钮切编辑模式粘贴/输入完整路径 -->
       <div class="flex items-center gap-2 min-w-0">
-        <el-breadcrumb separator="/" class="min-w-0">
-          <el-breadcrumb-item v-for="(seg, i) in crumbSegments" :key="i">
-            <span class="cursor-pointer hover:text-blue-500" @click="goToLevel(i)">{{ seg }}</span>
-          </el-breadcrumb-item>
-        </el-breadcrumb>
-        <div class="ml-auto flex items-center gap-2 shrink-0">
-          <el-input
+        <div class="flex-1 min-w-0 path-bar" @click="startEdit">
+          <template v-if="!editing">
+            <span class="crumb-seg" :class="{ cur: i === crumbSegments.length - 1 }" v-for="(seg, i) in crumbSegments" :key="i" @click.stop="goToLevel(i)">{{ seg }}</span>
+          </template>
+          <input
+            v-else
+            ref="pathEditEl"
             v-model="pathInput"
-            size="small"
-            placeholder="粘贴路径，如 D:\工作\产品"
-            class="!w-56"
-            clearable
+            class="path-edit"
+            spellcheck="false"
+            placeholder="输入完整路径，如 D:\文件管理系统\web"
             @keyup.enter="openPath"
+            @keyup.esc="editing = false"
+            @blur="editing = false"
           />
-          <el-button size="small" @click="openPath">打开</el-button>
-          <el-button size="small" :icon="DocumentCopy" title="复制当前目录路径" @click="copyCurrentPath">复制路径</el-button>
         </div>
+        <el-button size="small" :icon="DocumentCopy" title="复制当前目录路径" @click="copyCurrentPath">复制路径</el-button>
       </div>
 
       <div class="flex items-center gap-2">
@@ -101,6 +101,17 @@ import { api, type ChildRow } from '../api'
 const showHidden = ref(false)
 const pathInput = ref('')
 const ctx = ref<{ x: number; y: number; row: BrowseNode } | null>(null)
+/* 资源管理器式路径条：默认展示可点分段，点击切编辑模式 */
+const editing = ref(false)
+const pathEditEl = ref<HTMLInputElement | null>(null)
+function startEdit() {
+  pathInput.value = currentPath()
+  editing.value = true
+  requestAnimationFrame(() => {
+    pathEditEl.value?.focus()
+    pathEditEl.value?.select()
+  })
+}
 
 type BrowseNode = {
   frn: number
@@ -232,20 +243,21 @@ function copyCurrentPath() {
 async function openPath() {
   const p = pathInput.value.trim()
   if (!p) return
+  editing.value = false
   try {
-    const frn = await api.resolvePath(p)
-    if (frn === 0) {
-      currentFrn.value = 0
-      segments.value = []
-    } else {
-      currentFrn.value = frn
-      const leaf = p.trim().replace(/[\\/]+$/, '').split(/[\\/]/).pop() || ''
-      segments.value = [{ frn, label: leaf }]
+    // 逐级解析（frn_by_path 单段即可判定），拿到整链 FRN 后一次导航到位
+    const chain = await api.resolvePathChain(p)
+    if (!chain.length) {
+      ElMessage.warning('路径不在索引中：' + p)
+      return
     }
-    volumeRoot.value = p.split(/[\\/]/)[0] || 'D:'
+    const last = chain[chain.length - 1]
+    currentFrn.value = last.frn
+    // 卷根（frn=0）清空链；否则整链填充（含每一级，面包屑完整可回跳）
+    segments.value = chain.filter((c) => c.frn !== 0).map((c) => ({ frn: c.frn, label: c.name }))
+    volumeRoot.value = (p.split(/[\\/]/)[0] || 'D:').toUpperCase()
     pathInput.value = currentPath()
     await loadChildren()
-    ElMessage.success('已定位：' + currentPath())
   } catch (e) {
     ElMessage.warning(String(e))
   }
@@ -360,6 +372,46 @@ function onRow(row: BrowseNode) {
 <style scoped>
 .num-tab {
   font-variant-numeric: tabular-nums;
+}
+/* 资源管理器式路径条 */
+.path-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--line, #e4e7ed);
+  border-radius: 6px;
+  background: #fff;
+  cursor: text;
+  overflow: hidden;
+  min-width: 0;
+}
+.crumb-seg {
+  padding: 2px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  color: var(--ink-2, #606266);
+  font-size: 13px;
+  flex-shrink: 0;
+}
+.crumb-seg:hover {
+  background: var(--moss-50, #f4f6f2);
+  color: var(--moss-700, #55664a);
+}
+.crumb-seg.cur {
+  color: var(--moss-600, #6e7a62);
+  font-weight: 600;
+}
+.path-edit {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  font-size: 13px;
+  background: transparent;
+  color: var(--ink-2, #303133);
 }
 /* 素笺对齐：右键菜单纸白 + 苔绿 hover（danger 赭红系） */
 .ctx-menu {

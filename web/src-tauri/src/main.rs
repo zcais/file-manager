@@ -255,6 +255,30 @@ fn resolve_path(state: State<'_, AppState>, path: String) -> Result<u64, String>
 }
 
 #[derive(Serialize)]
+struct PathChainSeg {
+    frn: u64,
+    name: String,
+}
+
+/// 整链解析：返回路径每一级的 FRN+名称（资源管理器式路径条的回跳数据）
+#[tauri::command]
+fn resolve_path_chain(state: State<'_, AppState>, path: String) -> Result<Vec<PathChainSeg>, String> {
+    let volume = state.volume.lock().unwrap().clone();
+    let store = state.store.lock().unwrap();
+    let st = store.as_ref().ok_or("索引库未就绪（请先建库）")?;
+    let chain = st
+        .path_chain(&volume, &path)
+        .map_err(|e| format!("路径查询失败：{e}"))?;
+    if chain.is_empty() {
+        return Err(format!("路径不在索引中：{path}"));
+    }
+    Ok(chain
+        .into_iter()
+        .map(|s| PathChainSeg { frn: s.frn, name: s.name })
+        .collect())
+}
+
+#[derive(Serialize)]
 struct IndexStatus {
     indexed: usize,
     db_rows: i64,
@@ -627,6 +651,7 @@ fn main() {
             list_children,
             path_of,
             resolve_path,
+            resolve_path_chain,
             index_status,
             rebuild_index
         ])

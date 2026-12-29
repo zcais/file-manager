@@ -43,6 +43,8 @@ export const api = {
     invoke<ChildRow[]>("list_children", { parentFrn }),
   pathOf: (frn: number) => invoke<string>("path_of", { frn }),
   resolvePath: (path: string) => invoke<number>("resolve_path", { path }),
+  resolvePathChain: (path: string) =>
+    invoke<{ frn: number; name: string }[]>("resolve_path_chain", { path }),
   status: () => invoke<IndexStatus>("index_status"),
   rebuild: () => invoke<string>("rebuild_index"),
 };

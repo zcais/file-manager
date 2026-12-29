@@ -1,9 +1,14 @@
 // T3 infra-store：SQLite 持久化层——WAL、批量写入、流式冷启动、USN 游标断点续传
 use rusqlite::{params, Connection};
 
-/// 一行文件记录（size/mtime 按架构决策只存这里，内存索引不背）
-pub struct Row {
+/// 路径链上的一段（逐级解析产物：FRN + 该级名称）
+pub struct PathSeg {
     pub frn: u64,
+    pub name: String,
+}
+
+/// 一行文件记录（size/mtime 按架构决策只存这里，内存索引不背）
+pub struct Row {    pub frn: u64,
     pub parent_frn: u64,
     pub name: String,
     pub is_dir: bool,
@@ -246,31 +251,45 @@ impl Store {
     /// path→FRN 反查：从卷根逐段下探（每段一次 parent 索引查询，千万级稳定）。
     /// path 形如 "D:\工作\产品"；返回末端目录的 FRN（不存在返回 Ok(None)）
     pub fn frn_by_path(&self, root: &str, path: &str) -> rusqlite::Result<Option<u64>> {
+        Ok(self
+            .path_chain(root, path)?
+            .last()
+            .map(|c| c.frn))
+    }
+
+    /// path→整链（每级 FRN+name，含中间目录；卷根不包含）。
+    /// 供前端资源管理器式路径条逐级回跳
+    pub fn path_chain(
+        &self,
+        root: &str,
+        path: &str,
+    ) -> rusqlite::Result<Vec<PathSeg>> {
         let norm = path.trim().trim_end_matches(['\\', '/']).to_string();
         let root_norm = root.trim_end_matches(['\\', ':']);
         let rel = norm
             .strip_prefix(root_norm)
             .map(|s| s.trim_start_matches(['\\', ':', '/']))
             .unwrap_or(&norm);
-        if rel.is_empty() {
-            return Ok(Some(0)); // 卷根
-        }
+        let mut chain = Vec::new();
         let mut parent = 0u64;
         for seg in rel.split(['\\', '/']).filter(|s| !s.is_empty()) {
             let mut stmt = self.conn.prepare(
-                "SELECT frn FROM files
+                "SELECT frn,name FROM files
                  WHERE volume_id=?1 AND parent_frn=?2 AND name=?3 COLLATE NOCASE LIMIT 1",
             )?;
-            let found: Option<u64> = stmt
+            let row: Option<(i64, String)> = stmt
                 .query_row(params![self.volume_id, parent as i64, seg], |r| {
-                    r.get::<_, i64>(0).map(|v| v as u64)
+                    Ok((r.get::<_, i64>(0)?, r.get(1)?))
                 })
                 .ok();
-            match found {
-                Some(f) => parent = f,
-                None => return Ok(None),
+            match row {
+                Some((frn, name)) => {
+                    parent = frn as u64;
+                    chain.push(PathSeg { frn: parent, name });
+                }
+                None => return Ok(Vec::new()), // 任一段缺失 = 路径无效
             }
         }
-        Ok(Some(parent))
+        Ok(chain)
     }
 }

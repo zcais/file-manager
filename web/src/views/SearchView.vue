@@ -21,7 +21,6 @@
               <Document v-else />
             </el-icon>
             <span class="text-ellipsis" v-html="highlight(row.name)"></span>
-            <el-tag v-if="row.is_dir" size="small" effect="plain">目录</el-tag>
           </div>
         </template>
       </el-table-column>
@@ -84,11 +83,11 @@ async function doSearch(q: string) {
   }
 }
 
-// 类型过滤：目录（无扩展名概念）始终保留；文件按扩展名匹配
+// 类型过滤：目录不算任何扩展名（选类型时只显示该类型文件）
 const filteredRows = computed(() => {
   if (!extFilter.value || extFilter.value === '全部') return rows.value
   const e = extFilter.value.toLowerCase()
-  return rows.value.filter((r) => r.is_dir || extOf(r.name) === e)
+  return rows.value.filter((r) => !r.is_dir && extOf(r.name) === e)
 })
 
 // 输入侧 query 由 App 顶栏传入；150ms debounce 后检索
