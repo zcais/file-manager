@@ -7,6 +7,11 @@ fn main() {
     let secs: u64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(30);
     let root = "D:";
     println!("== T4 USN 增量监听演示（{root}\\ · {secs}s 窗口）==");
+    match monitor::enable_manage_volume_privilege() {
+        Ok(()) => println!("[priv] SeManageVolumePrivilege 已启用"),
+        Err(1300) => println!("[priv] 令牌不含 SeManageVolumePrivilege（非管理员）"),
+        Err(e) => println!("[priv] 启用失败 err={e}"),
+    }
 
     // 监听走零特权句柄（USN QUERY/READ 无需管理员）；全量枚举才需要 GENERIC_READ
     let h = match monitor::open_volume_ro(root) {
