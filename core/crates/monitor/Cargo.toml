@@ -1,10 +1,10 @@
-[package]
+﻿[package]
 name = "monitor"
 version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-store = { path = "../store" }
+
 
 [[bin]]
 name = "monitor-demo"

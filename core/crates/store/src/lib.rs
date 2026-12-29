@@ -211,4 +211,35 @@ impl Store {
         }
         Ok(out)
     }
+
+    /// path→FRN 反查：从卷根逐段下探（每段一次 parent 索引查询，千万级稳定）。
+    /// path 形如 "D:\工作\产品"；返回末端目录的 FRN（不存在返回 Ok(None)）
+    pub fn frn_by_path(&self, root: &str, path: &str) -> rusqlite::Result<Option<u64>> {
+        let norm = path.trim().trim_end_matches(['\\', '/']).to_string();
+        let root_norm = root.trim_end_matches(['\\', ':']);
+        let rel = norm
+            .strip_prefix(root_norm)
+            .map(|s| s.trim_start_matches(['\\', ':', '/']))
+            .unwrap_or(&norm);
+        if rel.is_empty() {
+            return Ok(Some(0)); // 卷根
+        }
+        let mut parent = 0u64;
+        for seg in rel.split(['\\', '/']).filter(|s| !s.is_empty()) {
+            let mut stmt = self.conn.prepare(
+                "SELECT frn FROM files
+                 WHERE volume_id=?1 AND parent_frn=?2 AND name=?3 COLLATE NOCASE LIMIT 1",
+            )?;
+            let found: Option<u64> = stmt
+                .query_row(params![self.volume_id, parent as i64, seg], |r| {
+                    r.get::<_, i64>(0).map(|v| v as u64)
+                })
+                .ok();
+            match found {
+                Some(f) => parent = f,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(parent))
+    }
 }

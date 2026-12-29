@@ -154,9 +154,6 @@ dependencies = [
 [[package]]
 name = "monitor"
 version = "0.1.0"
-dependencies = [
- "store",
-]
 
 [[package]]
 name = "once_cell"

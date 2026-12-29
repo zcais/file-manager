@@ -156,8 +156,26 @@ function copyCurrentPath() {
     .catch(() => ElMessage.warning('复制失败（剪贴板权限受限）'))
 }
 
-function openPath() {
-  ElMessage.info('路径打开需先经索引定位（T5.1 规划：path→FRN 反查）')
+async function openPath() {
+  const p = pathInput.value.trim()
+  if (!p) return
+  try {
+    const frn = await api.resolvePath(p)
+    // 导航到目标目录：回溯面包屑链（FRN 链由 path_of 逐级重建代价高，直接整链替换为单级 + 末端 FRN）
+    if (frn === 0) {
+      currentFrn.value = 0
+      segments.value = []
+    } else {
+      currentFrn.value = frn
+      const leaf = p.trim_end_matches(['\\', '/']).split(/[\\/]/).pop() || ''
+      segments.value = [{ frn, label: leaf }]
+    }
+    pathInput.value = currentPath()
+    await loadChildren()
+    ElMessage.success('已定位：' + currentPath())
+  } catch (e) {
+    ElMessage.warning(String(e))
+  }
 }
 
 /* ---------- 目录内容 + 表头排序 ---------- */

@@ -223,6 +223,16 @@ fn path_of(state: State<'_, AppState>, frn: u64) -> Result<String, String> {
         .ok_or_else(|| format!("FRN {frn} 不在内存索引中"))
 }
 
+#[tauri::command]
+fn resolve_path(state: State<'_, AppState>, path: String) -> Result<u64, String> {
+    let volume = state.volume.lock().unwrap().clone();
+    let store = state.store.lock().unwrap();
+    let st = store.as_ref().ok_or("索引库未就绪（请先建库）")?;
+    st.frn_by_path(&volume, &path)
+        .map_err(|e| format!("路径查询失败：{e}"))?
+        .ok_or_else(|| format!("路径不在索引中：{path}（是否已建库？目录是否存在？）"))
+}
+
 #[derive(Serialize)]
 struct IndexStatus {
     indexed: usize,
@@ -555,6 +565,7 @@ fn main() {
             search_files,
             list_children,
             path_of,
+            resolve_path,
             index_status,
             rebuild_index
         ])

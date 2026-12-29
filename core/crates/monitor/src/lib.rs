@@ -23,6 +23,8 @@ const ATTR_DIR: u32 = 0x0000_0010;
 const R_FILE_CREATE: u32 = 0x0000_0100; // USN_REASON_FILE_CREATE
 const R_FILE_DELETE: u32 = 0x0000_0200; // USN_REASON_FILE_DELETE
 const R_RENAME_NEW: u32 = 0x0000_0001; // USN_REASON_RENAME_NEW_NAME
+const R_RENAME_OLD: u32 = 0x0000_0002; // USN_REASON_RENAME_OLD_NAME
+const R_DATA_TRUNCATION: u32 = 0x0000_0040; // USN_REASON_DATA_TRUNCATION
 const R_DATA_OVERWRITE: u32 = 0x0000_0040; // USN_REASON_DATA_OVERWRITE
 const R_DATA_EXTEND: u32 = 0x0000_0080; // USN_REASON_DATA_EXTEND
 const R_CLOSE: u32 = 0x8000_0000; // USN_REASON_CLOSE（写完成标志）
@@ -333,6 +335,19 @@ pub enum Change {
     JournalWrap, // 日志溢出/游标失效信号（上层触发全量重建）
 }
 
+/// read_changes 的批内原始记录（归并前的中间形态）
+struct PendingRec {
+    frn: u64,
+    parent: u64,
+    name: String,
+    is_dir: bool,
+    rename_new: bool,
+    rename_old: bool,
+    create: bool,
+    delete: bool,
+    data: bool,
+}
+
 /// 读取一批变更直到游标追平（bytes_to_wait=0 非阻塞轮询模式）
 /// 返回 (本批变更, 新游标)
 pub fn read_changes(h: HANDLE, js: &JournalState, max: usize) -> Result<(Vec<Change>, u64), DWORD> {
@@ -374,6 +389,7 @@ pub fn read_changes(h: HANDLE, js: &JournalState, max: usize) -> Result<(Vec<Cha
     }
     let next_usn = u64::from_le_bytes(out[..8].try_into().unwrap());
     let mut changes = Vec::new();
+    let mut pending: Vec<PendingRec> = Vec::new();
     let mut p = 8usize;
     while p + REC_HEADER <= returned as usize && changes.len() < max {
         let rec_len = u32::from_le_bytes(out[p..p + 4].try_into().unwrap()) as usize;
@@ -396,31 +412,76 @@ pub fn read_changes(h: HANDLE, js: &JournalState, max: usize) -> Result<(Vec<Cha
                 .collect();
             name = String::from_utf16_lossy(&wide);
         }
-        // 语义归并：RENAME_NEW + 同 FRN 前后记录是改名；只有 DELETE；只有 CREATE；数据类=Modified
+        // 原始记录收集（不做单条归并）——跨记录配对在批尾统一处理：
+        // RENAME_OLD/RENAME_NEW 按 FRN 配对成完整 Renamed；CREATE 与后续 DATA 合并为 Created
         // CLOSE 位是「写完成」标志，剥离后再分类
         let r = reason & !R_CLOSE;
-        let chg = if r & R_RENAME_NEW != 0 {
-            // 改名事件里名字是新名；旧名在同 FRN 的 RENAME_OLD 记录（spike 阶段简化：新名即现名）
+        pending.push(PendingRec {
+            frn,
+            parent,
+            name,
+            is_dir,
+            rename_new: r & R_RENAME_NEW != 0,
+            rename_old: r & R_RENAME_OLD != 0,
+            create: r & R_FILE_CREATE != 0,
+            delete: r & R_FILE_DELETE != 0,
+            data: r & (R_DATA_OVERWRITE | R_DATA_EXTEND | R_DATA_TRUNCATION) != 0,
+        });
+        p += rec_len;
+    }
+
+    // ---- 批内归并（顺序敏感：RENAME_OLD 先于 RENAME_NEW 出现）----
+    let mut old_names: std::collections::HashMap<u64, (String, u64, bool)> =
+        std::collections::HashMap::new();
+    let mut created_data: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for rec in &pending {
+        if rec.rename_old {
+            old_names.insert(rec.frn, (rec.name.clone(), rec.parent, rec.is_dir));
+        }
+    }
+    for rec in &pending {
+        let chg = if rec.rename_new {
+            let old = old_names
+                .remove(&rec.frn)
+                .map(|(n, _, _)| n)
+                .unwrap_or_default();
             Change::Renamed {
-                frn,
-                parent,
-                old: String::new(),
-                new: name,
-                is_dir,
+                frn: rec.frn,
+                parent: rec.parent,
+                old,
+                new: rec.name.clone(),
+                is_dir: rec.is_dir,
             }
-        } else if r & R_FILE_DELETE != 0 {
-            Change::Deleted { frn, parent, name, is_dir }
-        } else if r & R_FILE_CREATE != 0 {
-            Change::Created { frn, parent, name, is_dir }
-        } else if r & (R_DATA_OVERWRITE | R_DATA_EXTEND) != 0 {
-            Change::Modified { frn, parent, name, is_dir }
+        } else if rec.delete {
+            Change::Deleted {
+                frn: rec.frn,
+                parent: rec.parent,
+                name: rec.name.clone(),
+                is_dir: rec.is_dir,
+            }
+        } else if rec.create {
+            // 新建 + 同批数据写入 = 一次 Created（落库时数据已在）；记入 set 供后续 data 记录去重
+            created_data.insert(rec.frn);
+            Change::Created {
+                frn: rec.frn,
+                parent: rec.parent,
+                name: rec.name.clone(),
+                is_dir: rec.is_dir,
+            }
+        } else if rec.data {
+            if created_data.contains(&rec.frn) {
+                continue; // 同批已按 Created 归并（新建即写入的典型场景）
+            }
+            Change::Modified {
+                frn: rec.frn,
+                parent: rec.parent,
+                name: rec.name.clone(),
+                is_dir: rec.is_dir,
+            }
         } else {
-            // 其余 reason（属性变更等）spike 阶段忽略
-            p += rec_len;
-            continue;
+            continue; // 其余 reason（属性变更等）忽略
         };
         changes.push(chg);
-        p += rec_len;
     }
     Ok((changes, next_usn))
 }
