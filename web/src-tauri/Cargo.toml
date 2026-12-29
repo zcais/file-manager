@@ -6,6 +6,11 @@ edition = "2021"
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[features]
+# 裸 cargo build --release 时必须启用（tauri CLI 会自动带）：
+# 关闭 dev cfg → generate_context 用 frontendDist 内嵌资源而非 devUrl
+custom-protocol = ["tauri/custom-protocol"]
+
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-shell = "2"
