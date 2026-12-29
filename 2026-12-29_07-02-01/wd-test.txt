@@ -1,0 +1,41 @@
+=== [A] 基线 probe ===
+[priv] 令牌不含 SeManageVolumePrivilege（非管理员，READ 之外将受限）
+C:\ QUERY failed err=1
+C:\ ENUM => err=1 (expect 5 without admin; 1 = bad FSCTL)
+D:\ QUERY failed err=1
+D:\ ENUM => err=1 (expect 5 without admin; 1 = bad FSCTL)
+=== [B] Defender 排除(仓库目录+进程名)后 probe ===
+[priv] 令牌不含 SeManageVolumePrivilege（非管理员，READ 之外将受限）
+C:\ QUERY failed err=1
+C:\ ENUM => err=1 (expect 5 without admin; 1 = bad FSCTL)
+D:\ QUERY failed err=1
+D:\ ENUM => err=1 (expect 5 without admin; 1 = bad FSCTL)
+=== [C] DisableRealtimeMonitoring=true 后 probe ===
+[priv] 令牌不含 SeManageVolumePrivilege（非管理员，READ 之外将受限）
+C:\ QUERY failed err=1
+C:\ ENUM => err=1 (expect 5 without admin; 1 = bad FSCTL)
+D:\ QUERY failed err=1
+D:\ ENUM => err=1 (expect 5 without admin; 1 = bad FSCTL)
+=== [D] SYSTEM 令牌跑 probe (schtasks) ===
+SUCCESS: The scheduled task "usnsysprobe" has successfully been created.
+SUCCESS: Attempted to run the scheduled task "usnsysprobe".
+[priv] 令牌不含 SeManageVolumePrivilege（非管理员，READ 之外将受限）
+C:\ QUERY failed err=1
+C:\ ENUM => err=1 (expect 5 without admin; 1 = bad FSCTL)
+D:\ QUERY failed err=1
+D:\ ENUM => err=1 (expect 5 without admin; 1 = bad FSCTL)
+=== [E] rdbypass (READ 直调，jid 取自 fsutil) ===
+[priv] 令牌不含 SeManageVolumePrivilege（非管理员，READ 之外将受限）
+== --rdbypass: READ 直调（journal id 来自 fsutil readjournal） ==
+C:\ READ(jid=0x1dd882033d40552) => OK next_usn=3573613072 bytes=65456
+=== [F] volg 修复版 (GUID 去尾反斜杠) ===
+[priv] 令牌不含 SeManageVolumePrivilege（非管理员，READ 之外将受限）
+== --volg: 卷 GUID 路径 + QUERY ==
+C:\ guid=\\?\Volume{6dac14b4-03cf-40bc-a178-4e89b2c5c4a0}\
+C:\ open-form=\\?\Volume{6dac14b4-03cf-40bc-a178-4e89b2c5c4a0}
+C:\ QUERY-guid => err=1
+D:\ guid=\\?\Volume{ad3ed980-0000-0000-0000-100000000000}\
+D:\ open-form=\\?\Volume{ad3ed980-0000-0000-0000-100000000000}
+D:\ QUERY-guid => err=1
+=== [G] 恢复实时保护 ===
+RealTime=False

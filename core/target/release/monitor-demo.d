@@ -1,0 +1,1 @@
+D:\a\file-manager\file-manager\core\target\release\monitor-demo.exe: D:\a\file-manager\file-manager\core\crates\monitor\src\bin\monitor-demo.rs D:\a\file-manager\file-manager\core\crates\monitor\src\lib.rs D:\a\file-manager\file-manager\core\crates\store\src\lib.rs

@@ -1,0 +1,19 @@
+=== whoami (提权状态: 12288=High/elevated) ===
+
+BUILTIN\Administrators                                        Alias            S-1-5-32-544 Mandatory group, Enabled by default, Enabled group, Group owner
+Mandatory Label\High Mandatory Level                          Label            S-1-16-12288                                                                
+
+=== fsutil fsinfo drives ===
+
+Drives: C:\ D:\ 
+=== fsutil usn queryjournal C: (微软工具对照) ===
+Usn Journal ID   : 0x01dd882033d40552
+First Usn        : 0x00000000d5000000
+Next Usn         : 0x00000000d757a890
+Lowest Valid Usn : 0x0000000000000000
+Max Usn          : 0x00000fffffff0000
+Maximum Size     : 0x0000000002000000 (32.0 MB)
+Allocation Delta : 0x0000000000800000 ( 8.0 MB)
+Minimum record version supported : 2
+Maximum record version supported : 4
+Write range tracking: Disabled

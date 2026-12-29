@@ -1,0 +1,7 @@
+[priv] 令牌不含 SeManageVolumePrivilege（非管理员，READ 之外将受限）
+== T2 spike：MFT 全量枚举（C:\）==
+build: fsctl_enum=0x0900B0 rec_hdr=60B
+USN journal 不存在（err=1）——正在创建（128MB / 16MB）...
+创建失败（错误码 87）——请以管理员运行本程序，或手动执行：
+  fsutil usn createjournal m=134217728 a=16777216 C:\
+EXIT=3

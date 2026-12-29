@@ -1,0 +1,122 @@
+open[rw] ok=True err=0
+  IS_MOUNTED_10 0x90028 ok=True err=0 ret=0
+  NTFSDATA_25 0x90064 ok=True err=0 ret=128
+  QUERY_36 0x90090 ok=False err=1 ret=128
+  ENUM_44 0x900B0 ok=False err=1 ret=128
+  -- QUERY 缓冲尺寸扫描 --
+  QUERY outBuf=16 ok=False err=1 ret=0
+  QUERY outBuf=24 ok=False err=1 ret=0
+  QUERY outBuf=48 ok=False err=1 ret=0
+  QUERY outBuf=56 ok=False err=1 ret=0
+  QUERY outBuf=64 ok=False err=1 ret=0
+  QUERY outBuf=128 ok=False err=1 ret=0
+  QUERY outBuf=1024 ok=False err=1 ret=0
+open[r] ok=True err=0
+  IS_MOUNTED_10 0x90028 ok=True err=0 ret=0
+  NTFSDATA_25 0x90064 ok=True err=0 ret=128
+  QUERY_36 0x90090 ok=False err=1 ret=128
+  ENUM_44 0x900B0 ok=False err=1 ret=128
+  -- QUERY 缓冲尺寸扫描 --
+  QUERY outBuf=16 ok=False err=1 ret=0
+  QUERY outBuf=24 ok=False err=1 ret=0
+  QUERY outBuf=48 ok=False err=1 ret=0
+  QUERY outBuf=56 ok=False err=1 ret=0
+  QUERY outBuf=64 ok=False err=1 ret=0
+  QUERY outBuf=128 ok=False err=1 ret=0
+  QUERY outBuf=1024 ok=False err=1 ret=0
+open[zero] ok=True err=0
+  IS_MOUNTED_10 0x90028 ok=False err=1 ret=128
+  NTFSDATA_25 0x90064 ok=False err=1 ret=128
+  QUERY_36 0x90090 ok=False err=1 ret=128
+  ENUM_44 0x900B0 ok=False err=1 ret=128
+  -- QUERY 缓冲尺寸扫描 --
+  QUERY outBuf=16 ok=False err=1 ret=0
+  QUERY outBuf=24 ok=False err=1 ret=0
+  QUERY outBuf=48 ok=False err=1 ret=0
+  QUERY outBuf=56 ok=False err=1 ret=0
+  QUERY outBuf=64 ok=False err=1 ret=0
+  QUERY outBuf=128 ok=False err=1 ret=0
+  QUERY outBuf=1024 ok=False err=1 ret=0
+
+=== fsutil usn readjournal C: (read 对照) ===
+USN Journal ID    : 0x01dd882033d40552
+First USN         : 3573547008
+Next USN          : 3612851320
+Start USN         : 0
+Min major version : Supported=2, requested=2
+Max major version : Supported=4, requested=4
+
+Usn               : 3573547008
+File name         : libctl3d32.a
+File name length  : 24
+Reason            : 0x80000800: Security change | Close
+Time stamp        : 12/14/2026 1:59:37
+File attributes   : 0x00000020: Archive
+File ID           : 0000000000000000000100000012dc70
+Parent file ID    : 0000000000000000000100000012d390
+=== fsutil usn enumjournal C: (enum 对照) ===
+enumjournal is an invalid parameter.
+---- USN Commands Supported ----
+
+createJournal           Create a USN journal
+deleteJournal           Delete a USN journal
+enableRangeTracking     Enable write range tracking for a volume
+enumData                Enumerate USN data
+queryJournal            Query the USN data for a volume
+=== fsutil usn createjournal 试 C: (对照 CREATE 38) ===
+=== fltmc filters ===
+
+Filter Name                     Num Instances    Altitude    Frame
+------------------------------  -------------  ------------  -----
+bindflt                                 1       409800         0
+WdFilter                                4       328010         0
+storqosflt                              0       244000         0
+wcifs                                   0       189900         0
+PrjFlt                                  0       189800         0
+CldFlt                                  0       180451         0
+bfs                                     6       150000         0
+FileCrypt                               0       141100         0
+luafv                                   1       135000         0
+UnionFS                                 0       130850         0
+npsvctrig                               1        46000         0
+Wof                                     1        40700         0
+=== fltmc instances ===
+Filter                Volume Name                              Altitude        Instance Name       Frame   SprtFtrs  VlStatus
+--------------------  -------------------------------------  ------------  ----------------------  -----   --------  --------
+WdFilter                                                        328010     WdFilter Instance         0     0000000f  
+WdFilter              C:                                        328010     WdFilter Instance         0     0000000f  
+WdFilter              D:                                        328010     WdFilter Instance         0     0000000f  
+WdFilter              \Device\Mup                               328010     WdFilter Instance         0     0000000f  
+Wof                   C:                                         40700     Wof Instance              0     0000000f  
+bfs                                                             150000     bfs                       0     0000000f  
+bfs                   C:                                        150000     bfs                       0     0000000f  
+bfs                   D:                                        150000     bfs                       0     0000000f  
+bfs                   \Device\Mailslot                          150000     bfs                       0     0000000f  
+bfs                   \Device\Mup                               150000     bfs                       0     0000000f  
+bfs                   \Device\NamedPipe                         150000     bfs                       0     0000000f  
+bindflt               C:                                        409800     bindflt Instance          0     0000000f  
+luafv                 C:                                        135000     luafv                     0     0000000f  
+npsvctrig             \Device\NamedPipe                          46000     npsvctrig                 0     00000008  
+=== spike --nt (NTSTATUS) ===
+[priv] 令牌不含 SeManageVolumePrivilege（非管理员，READ 之外将受限）
+C:\ NT-QUERY status=0xC0000010 (C0000001=INVALID_FUNCTION, C0000022=ACCESS_DENIED)
+D:\ NT-QUERY status=0xC0000010 (C0000001=INVALID_FUNCTION, C0000022=ACCESS_DENIED)
+=== spike --route ===
+[priv] 令牌不含 SeManageVolumePrivilege（非管理员，READ 之外将受限）
+vol-focused \\.\D: => mounted=OK ntfsdata=OK query_usn=err=1
+dir-direct D:\ => mounted=OK ntfsdata=OK query_usn=err=1
+vol-focused \\.\C: => mounted=OK ntfsdata=OK query_usn=err=1
+=== spike --zero ===
+[priv] 令牌不含 SeManageVolumePrivilege（非管理员，READ 之外将受限）
+acc=0 flags=0 => QUERY err=1 | ENUM err=1
+acc=0 flags=BACKUP => QUERY err=1 | ENUM err=1
+acc=0 flags=SEQ => QUERY err=1 | ENUM err=1
+=== spike --volg (卷 GUID 路径) ===
+[priv] 令牌不含 SeManageVolumePrivilege（非管理员，READ 之外将受限）
+== --volg: 卷 GUID 路径 + QUERY ==
+C:\ guid=\\?\Volume{6dac14b4-03cf-40bc-a178-4e89b2c5c4a0}\
+C:\ open-form=\\?\Volume{6dac14b4-03cf-40bc-a178-4e89b2c5c4a0}
+C:\ QUERY-guid => err=1
+D:\ guid=\\?\Volume{ad3ed980-0000-0000-0000-100000000000}\
+D:\ open-form=\\?\Volume{ad3ed980-0000-0000-0000-100000000000}
+D:\ QUERY-guid => err=1

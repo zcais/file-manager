@@ -1,0 +1,1 @@
+D:\a\file-manager\file-manager\core\target\release\spike-usn.exe: D:\a\file-manager\file-manager\core\crates\monitor\src\lib.rs D:\a\file-manager\file-manager\core\crates\spike-usn\src\main.rs D:\a\file-manager\file-manager\core\crates\store\src\lib.rs
