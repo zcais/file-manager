@@ -1,5 +1,5 @@
 <template>
-  <div class="h-full flex flex-col p-4 gap-3 overflow-auto">
+  <div class="h-full flex flex-col p-4 gap-3 overflow-hidden">
     <!-- 收益统计（S11 数字滚动：首次进入触发一次） -->
     <div class="flex gap-3">
       <el-card v-for="s in stats" :key="s.label" shadow="never" class="flex-1">

@@ -556,10 +556,10 @@ fn walk_tree(
         fn FindClose(h: HANDLE) -> i32;
     }
     const FIND_FIRST_EX_LARGE_FETCH: u32 = 2;
-    // WIN32_FIND_DATAW 本机实测布局（wfd_dump2.rs 两次独立 dump 交叉一致，2026-12-29）：
-    // attrs@0, ctime@4, atime@12, wtime@20..28（标准），
-    // 保留@28..32（4 字节零），sizeLow@32, sizeHigh@36（+4），name@48（+4）。
-    // 注意：与 MSDN 文档不符但与本机行为一致——size 读 28 会拿到 wtime 残片（EB/TB 级巨数的根源）
+    // WIN32_FIND_DATAW 标准布局（MSDN；wfd_dump2.exe 对 131072 字节文件双 flags 实测一致，2026-12-30）：
+    // attrs@0, ctime@4, atime@12, wtime@20..28, sizeHigh@28..32, sizeLow@32..36,
+    // reserved@36..44, name@44（260 个 u16），altName@564
+    // 此前两版错误：sizeLow 误读 @28（wtime 残片→EB/TB 级巨数入库）；name 误读 @48（丢前 2 字符）
     const WFD_LEN: usize = 596;
 
     let counter = AtomicU64::new(1); // 合成 FRN 计数
@@ -590,16 +590,16 @@ fn walk_tree(
         }
         loop {
             let attrs = u32::from_le_bytes(wfd[0..4].try_into().unwrap());
+            let size_high = u32::from_le_bytes(wfd[28..32].try_into().unwrap()) as u64;
             let size_low = u32::from_le_bytes(wfd[32..36].try_into().unwrap()) as u64;
-            let size_high = u32::from_le_bytes(wfd[36..40].try_into().unwrap()) as u64;
             let size = size_low | (size_high << 32);
-            // wtime@20..28（本机实测：标准位）
+            // wtime@20..28（FILETIME，标准位）
             let ft = u64::from_le_bytes(wfd[20..28].try_into().unwrap());
             let mtime = if ft >= 116_444_736_000_000_000 { (ft - 116_444_736_000_000_000) / 10_000_000 } else { 0 };
             let name_raw: Vec<u16> = {
                 let mut v = Vec::with_capacity(260);
                 for i in 0..260usize {
-                    let c = u16::from_le_bytes(wfd[48 + i * 2..50 + i * 2].try_into().unwrap());
+                    let c = u16::from_le_bytes(wfd[44 + i * 2..46 + i * 2].try_into().unwrap());
                     if c == 0 {
                         break;
                     }

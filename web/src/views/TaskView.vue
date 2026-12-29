@@ -1,5 +1,5 @@
 <template>
-  <div class="h-full flex flex-col p-4 gap-3 overflow-auto">
+  <div class="h-full flex flex-col p-4 gap-3 overflow-hidden">
     <div class="flex items-center gap-2">
       <span class="text-sm font-medium">后台任务</span>
       <span class="src-pill wx">耗时操作不阻塞界面</span>

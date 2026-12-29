@@ -10,6 +10,14 @@
 @tailwind components;
 @tailwind utilities;
 
+/* preflight 已关闭（见 tailwind.config.js），补最小重置：统一 border-box，
+   否则 h-full + p-4 按 content-box 计算会恒定溢出父容器 26px，多出一条页面滚动条 */
+*,
+::before,
+::after {
+  box-sizing: border-box;
+}
+
 html,
 body,
 #app {
@@ -142,6 +150,26 @@ body,
 .side-aside {
   background: var(--panel);
   border-right: 1px solid var(--line);
+}
+/* 顶栏：主题苔绿底，边界靠下缘阴影区分（不再画 border-b） */
+.app-titlebar {
+  background: linear-gradient(180deg, var(--moss-600), var(--moss-500));
+  color: var(--paper);
+  box-shadow: 0 2px 8px rgba(75, 88, 66, 0.28);
+  position: relative;
+  z-index: 5;
+}
+.app-titlebar .serif-title {
+  color: var(--paper);
+}
+/* 顶栏文字按钮/图标：纸色，悬停浮出纸白 */
+.app-titlebar .el-button {
+  color: var(--paper);
+}
+.app-titlebar .el-button:hover,
+.app-titlebar .el-button:focus-visible {
+  color: #fff;
+  background-color: rgba(255, 253, 249, 0.14);
 }
 .vol-divider {
   border-top: 1px solid var(--line-soft);

@@ -6,9 +6,9 @@
       <template #header><span class="serif-title text-[14px]">索引与监控<span class="fr-tag">FR-01 / 03 / 16</span></span></template>
       <div class="space-y-4">
         <div class="flex items-center gap-3">
-          <span class="w-44 text-sm">全量建库（枚举 MFT / 降级遍历）</span>
+          <span class="w-44 text-sm">全量建库</span>
           <el-button type="primary" size="small" :loading="buildState.busy" @click="rebuild">开始建库</el-button>
-          <span v-if="buildState.progress" class="text-xs text-[color:var(--moss-600)] num-tab">{{ buildState.progress }}</span>
+          <span v-if="buildState.busy" class="text-xs text-[color:var(--moss-600)] num-tab">{{ buildState.count.toLocaleString() }} 项</span>
         </div>
         <div v-if="buildState.done" class="text-xs text-[color:var(--ink-3)] num-tab">{{ buildState.done }}</div>
         <div class="flex items-center gap-3">
@@ -88,10 +88,10 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
+import { inject, ref, type Ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Plus } from '@element-plus/icons-vue'
-import { api, events } from '../api'
+import { api } from '../api'
 
 const vols = ref(['C', 'D', 'E'])
 const tray = ref(true)
@@ -108,17 +108,15 @@ function addRule() {
 }
 
 /* ---------- 全量建库（T5.1）：状态由 App.vue 全局订阅（切页不丢），此处只注入展示 ---------- */
-import { inject, type Ref } from 'vue'
-const buildState = inject<Ref<{ busy: boolean; progress: string; done: string }>>(
+const buildState = inject<Ref<{ busy: boolean; progress: string; done: string; count: number; maxCount: number }>>(
   'buildState',
-  ref({ busy: false, progress: '', done: '' }),
+  ref({ busy: false, progress: '', done: '', count: 0, maxCount: 0 }),
 )
 
 async function rebuild() {
   try {
     await api.rebuild()
     buildState.value.busy = true
-    buildState.value.progress = '启动中…'
   } catch (e) {
     ElMessage.warning(String(e))
   }

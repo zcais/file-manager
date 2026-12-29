@@ -1,5 +1,5 @@
 <template>
-  <div class="h-full flex flex-col p-4 gap-3 overflow-auto">
+  <div class="h-full flex flex-col p-4 gap-3 overflow-hidden">
     <!-- 过滤器条：类型过滤真实生效（前端对已返回结果过滤） -->
     <div class="flex items-center gap-2">
       <el-select v-model="extFilter" size="small" class="w-28" clearable placeholder="类型">

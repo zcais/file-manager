@@ -16,7 +16,21 @@
       <div class="flex items-center gap-2 min-w-0">
         <div class="flex-1 min-w-0 path-bar" @click="startEdit">
           <template v-if="!editing">
-            <span class="crumb-seg" :class="{ cur: i === crumbSegments.length - 1 }" v-for="(seg, i) in crumbSegments" :key="i" @click.stop="goToLevel(i)">{{ seg }}</span>
+            <span class="crumb-seg" :class="{ cur: !segments.length }" :title="volumeRoot" @click.stop="goToRoot">{{ volumeRoot.replace(':', '') }}</span>
+            <span class="crumb-arrow" title="展开此层下的文件夹" @click.stop="openCrumbMenu(-1, $event)">›</span>
+            <template v-for="(seg, i) in segments" :key="seg.frn">
+              <span
+                class="crumb-seg"
+                :class="{ cur: i === segments.length - 1 }"
+                :title="currentPathTo(i)"
+                @click.stop="goToLevel(i)"
+              >{{ seg.label }}</span>
+              <span
+                class="crumb-arrow"
+                title="展开此层下的文件夹"
+                @click.stop="openCrumbMenu(i, $event)"
+              >›</span>
+            </template>
           </template>
           <input
             v-else
@@ -32,6 +46,28 @@
         </div>
         <el-button size="small" :icon="DocumentCopy" title="复制当前目录路径" @click="copyCurrentPath">复制路径</el-button>
       </div>
+
+      <!-- 面包屑下拉：某层 › 的同级子文件夹列表 -->
+      <teleport to="body">
+        <div
+          v-if="crumbMenu"
+          class="crumb-menu fixed z-[3000] min-w-[200px] max-h-[320px] overflow-auto rounded-md border bg-white shadow-lg py-1 text-sm select-none"
+          :style="{ left: crumbMenu.x + 'px', top: crumbMenu.y + 'px' }"
+          @click.stop
+        >
+          <div
+            v-for="c in crumbMenu.items"
+            :key="c.frn"
+            class="px-3 py-1.5 hover:bg-gray-100 cursor-pointer flex items-center gap-2 truncate"
+            @click.stop="jumpToCrumb(c)"
+          >
+            <el-icon :size="14" color="#e6a23c"><FolderOpened /></el-icon>
+            <span class="truncate">{{ c.label }}</span>
+            <span v-if="c.items != null" class="ml-auto text-xs text-gray-400 num-tab shrink-0">{{ c.items }}</span>
+          </div>
+          <div v-if="!crumbMenu.items.length" class="px-3 py-2 text-xs text-gray-400">无子文件夹</div>
+        </div>
+      </teleport>
 
       <div class="flex items-center gap-2">
         <span class="text-xs text-gray-500">{{ itemCount }} · 按索引直出 · 表头点击排序</span>
@@ -199,26 +235,76 @@ function onTreeNode(node: TreeNode) {
   if (node.frn === '0') {
     segments.value = []
   } else {
-    // 面包屑整链重建代价高，先以「卷根 + 叶」两级呈现；层级随导航自然生长
-    segments.value = [{ frn: node.frn, label: node.label }]
+    // 用完整路径回溯整链（与 openPath 一致）：否则面包屑只剩叶级，D:\docs 会显示成 D:\
+    api
+      .resolvePathChain(node.path.replace(/\\+$/, ''))
+      .then((chain) => {
+        segments.value = chain
+          .filter((c) => c.frn !== '0')
+          .map((c) => ({ frn: c.frn, label: c.name }))
+      })
+      .catch(() => {
+        // 链解析失败（路径未入索引等）：退回「卷根 + 叶」两级
+        segments.value = [{ frn: node.frn, label: node.label }]
+      })
   }
   volumeRoot.value = node.path.split('\\')[0]
   pathInput.value = node.path
   loadChildren()
 }
 
-/* ---------- 面包屑：FRN 链动态回溯 ---------- */
+/* ---------- 面包屑：FRN 链动态回溯 + › 下拉同级文件夹 ---------- */
 const segments = ref<{ frn: string; label: string }[]>([])
-const crumbSegments = computed(() => [volumeRoot.value + '\\', ...segments.value.map((s) => s.label)])
+
+function goToRoot() {
+  crumbMenu.value = null
+  segments.value = []
+  currentFrn.value = '0' // 卷根（字符串；数字 0 会被 Rust String 反序列化拒绝）
+  pathInput.value = volumeRoot.value + '\\'
+  loadChildren()
+}
 
 function goToLevel(i: number) {
-  if (i === 0) {
-    currentFrn.value = 0
-    segments.value = []
-  } else {
-    segments.value = segments.value.slice(0, i)
-    currentFrn.value = segments.value[segments.value.length - 1].frn
+  crumbMenu.value = null
+  segments.value = segments.value.slice(0, i + 1)
+  currentFrn.value = segments.value[segments.value.length - 1].frn
+  pathInput.value = currentPath()
+  loadChildren()
+}
+
+function currentPathTo(i: number): string {
+  return volumeRoot.value + '\\' + segments.value.slice(0, i + 1).map((s) => s.label).join('\\')
+}
+
+/* › 下拉：列出该层下的子文件夹（= 下一段的同级选项），点击即跳 */
+const crumbMenu = ref<{ level: number; x: number; y: number; items: BrowseNode[] } | null>(null)
+
+async function openCrumbMenu(i: number, e: MouseEvent) {
+  if (crumbMenu.value?.level === i) {
+    crumbMenu.value = null
+    return
   }
+  // i = -1 表示卷根（segments 为空时）：子文件夹即卷根直接子项
+  const parentFrn = i < 0 ? '0' : segments.value[i].frn
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+  crumbMenu.value = { level: i, x: rect.left, y: rect.bottom + 4, items: [] } // 先出壳，数据到了填充
+  try {
+    const items = (await api.listChildren(parentFrn))
+      .filter((r) => r.is_dir)
+      .map(mapRow)
+    if (crumbMenu.value?.level === i) crumbMenu.value.items = items
+  } catch {
+    if (crumbMenu.value?.level === i) crumbMenu.value.items = []
+  }
+}
+
+function jumpToCrumb(c: BrowseNode) {
+  const level = crumbMenu.value?.level
+  crumbMenu.value = null
+  if (level == null) return
+  segments.value = [...segments.value.slice(0, Math.max(level, 0)), { frn: c.frn, label: c.label }]
+  currentFrn.value = c.frn
+  pathInput.value = currentPath()
   loadChildren()
 }
 
@@ -293,6 +379,7 @@ function onRowCtx(row: BrowseNode, _col: unknown, e: MouseEvent) {
 }
 function closeCtx() {
   ctx.value = null
+  crumbMenu.value = null
 }
 function onWinCtx(e: MouseEvent) {
   if (ctx.value && !(e.target as HTMLElement).closest('.ctx-menu')) closeCtx()
@@ -388,7 +475,7 @@ function onRow(row: BrowseNode) {
   min-width: 0;
 }
 .crumb-seg {
-  padding: 2px 8px;
+  padding: 2px 4px;
   border-radius: 4px;
   cursor: pointer;
   white-space: nowrap;
@@ -431,6 +518,29 @@ function onRow(row: BrowseNode) {
 .ctx-menu > div.danger:hover {
   background: #f7e9e4;
   color: var(--dgr-700);
+}
+/* 面包屑分隔符 ›：可点下拉该层子文件夹 */
+.crumb-arrow {
+  padding: 2px 2px;
+  border-radius: 4px;
+  cursor: pointer;
+  color: var(--ink-3, #909399);
+  font-size: 12px;
+  line-height: 1;
+  flex-shrink: 0;
+  user-select: none;
+}
+.crumb-arrow:hover {
+  background: var(--moss-50, #f4f6f2);
+  color: var(--moss-700, #55664a);
+}
+/* 面包屑下拉菜单：同右键菜单纸白风格 */
+.crumb-menu {
+  background: var(--panel, #fff);
+  border-color: var(--line, #e4e7ed);
+  box-shadow: var(--sh-2, 0 4px 12px rgba(0, 0, 0, 0.08));
+  border-radius: var(--r-md, 6px);
+  color: var(--ink-2, #606266);
 }
 /* 面包屑当前级：苔绿 */
 :deep(.el-breadcrumb__inner .cur-seg) {

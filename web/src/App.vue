@@ -1,7 +1,7 @@
 <template>
   <el-container class="h-full">
     <!-- 顶栏：全局搜索 + 索引状态 -->
-    <el-header height="52px" class="flex items-center gap-4 border-b border-gray-200 bg-white">
+    <el-header height="52px" class="app-titlebar flex items-center gap-4">
       <div class="flex items-center gap-2 select-none">
         <!-- 素笺品牌印章（青瓷定稿 SVG：苔绿径向渐变 + 双环细线 + 米金点缀） -->
         <svg
@@ -40,9 +40,9 @@
           <span class="text-xs text-gray-400">{{ searchPerf }}</span>
         </template>
       </el-input>
-      <div class="ml-auto flex items-center gap-3 text-xs text-gray-500">
+      <div class="ml-auto flex items-center gap-3 text-xs opacity-80">
         <span class="flex items-center gap-1">
-          <span class="inline-block w-2 h-2 rounded-full bg-green-500"></span>
+          <span class="inline-block w-2 h-2 rounded-full bg-[color:var(--paper)]"></span>
           USN 监听中
         </span>
         <span>索引 9,872,431 项 · 内存 612MB</span>
@@ -155,39 +155,49 @@ function switchTab(k: string) {
 import { provide } from 'vue'
 import { ElMessage as _ElMessage } from 'element-plus'
 import { events as _events } from './api'
-const buildState = ref<{ busy: boolean; progress: string; done: string }>({
+const buildState = ref<{ busy: boolean; done: string; count: number }>({
   busy: false,
-  progress: '',
   done: '',
+  count: 0,
 })
 provide('buildState', buildState)
 const _unsubs: (() => void)[] = []
+// 逐个注册、单条失败不阻断其余（权限缺失/通道异常时至少不产生未处理 rejection）
+async function wireEvent<T>(
+  reg: (cb: (v: T) => void) => Promise<() => void>,
+  cb: (v: T) => void,
+) {
+  try {
+    _unsubs.push(await reg(cb))
+  } catch (e) {
+    console.error('[events] 监听注册失败：', e)
+  }
+}
 onMounted(async () => {
   // 建库开始时补拉一次状态（应用可能在建库中途启动）
-  _unsubs.push(
-    await _events.onRebuildBusy((b) => {
-      buildState.value.busy = b
-      if (b) buildState.value.done = ''
-    }),
-  )
-  _unsubs.push(
-    await _events.onRebuildProgress((p) => (buildState.value.progress = `${p.message}`)),
-  )
-  _unsubs.push(
-    await _events.onRebuildDone((d) => {
+  await wireEvent(_events.onRebuildBusy, (b: boolean) => {
+    buildState.value.busy = b
+    if (b) {
+      buildState.value.done = ''
+      buildState.value.count = 0
+    }
+  })
+  await wireEvent(_events.onRebuildProgress, (p: { count: number; message: string }) => {
+    buildState.value.count = p.count
+  })
+  await wireEvent(
+    _events.onRebuildDone,
+    (d: { count: number; seconds: number; route: string }) => {
       buildState.value.busy = false
-      buildState.value.progress = ''
+      buildState.value.count = d.count
       buildState.value.done = `建库完成：${d.count.toLocaleString()} 项 · ${d.seconds.toFixed(1)}s · 路线 ${d.route === 'mft' ? 'MFT 枚举' : '目录遍历'}`
       _ElMessage.success(`索引已就绪（${d.count.toLocaleString()} 项）`)
-    }),
+    },
   )
-  _unsubs.push(
-    await _events.onRebuildError((msg) => {
-      buildState.value.busy = false
-      buildState.value.progress = ''
-      _ElMessage.error(String(msg))
-    }),
-  )
+  await wireEvent(_events.onRebuildError, (msg: string) => {
+    buildState.value.busy = false
+    _ElMessage.error(String(msg))
+  })
 })
 onBeforeUnmount(() => _unsubs.forEach((f) => f()))
 function onPageLeft() {
