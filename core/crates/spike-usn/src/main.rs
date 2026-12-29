@@ -24,6 +24,7 @@ const REC_HEADER: usize = 60;
 const ATTR_DIR: u32 = 0x0000_0010;
 // CTL_CODE(0x09 /*FILE_DEVICE_FILE_SYSTEM*/, 44 /*ENUM_USN_DATA*/, METHOD_BUFFERED, FILE_ANY_ACCESS)
 const FSCTL_ENUM_USN_DATA: DWORD = 0x0009_00b0;
+const FSCTL_READ_USN_JOURNAL: DWORD = 0x0009_00bb; // 功能号 46
 // CTL_CODE(0x09, 36 /*QUERY_USN_JOURNAL*/, METHOD_BUFFERED, FILE_ANY_ACCESS) —— 无需管理员
 const FSCTL_QUERY_USN_JOURNAL: DWORD = 0x0009_0090;
 // CTL_CODE(0x09, 38 /*CREATE_USN_JOURNAL*/, METHOD_BUFFERED, FILE_ANY_ACCESS) —— 需要管理员
@@ -394,6 +395,48 @@ fn main() {
         return;
     }
 
+    // --rdbypass：直接用已知 journal id 调 READ（绕过被拒的 QUERY）
+    if args.len() >= 2 && args[1] == "--rdbypass" {
+        println!("== --rdbypass: READ 直调（journal id 来自 fsutil readjournal） ==");
+        let jid: u64 = args.get(2).map(|s| {
+            if let Some(hex) = s.strip_prefix("0x") { u64::from_str_radix(hex, 16).unwrap_or(0) } else { s.parse().unwrap_or(0) }
+        }).unwrap_or(0);
+        if jid == 0 {
+            println!("用法: --rdbypass 0x<journal_id>  (fsutil usn queryjournal C: 查看)");
+            return;
+        }
+        unsafe {
+            for root in ["C:\\"] {
+                let h = open_volume(root);
+                if h == INVALID_HANDLE_VALUE {
+                    println!("{root} open err={}", GetLastError());
+                    continue;
+                }
+                #[repr(C)]
+                struct ReadUsnJournalData { StartUsn: u64, ReasonMask: u32, BytesToWaitFor: u32, Timeout: u64, BytesToWaitForForReadProc: usize, UsnJournalId: u64 }
+                let mut arg = ReadUsnJournalData { StartUsn: 0, ReasonMask: 0xFFFFFFFF, BytesToWaitFor: 0, Timeout: 0, BytesToWaitForForReadProc: 0, UsnJournalId: jid };
+                let mut returned: DWORD = 0;
+                let mut out = vec![0u8; 65536];
+                let ok = DeviceIoControl(
+                    h,
+                    FSCTL_READ_USN_JOURNAL,
+                    &mut arg as *mut _ as *mut core::ffi::c_void,
+                    std::mem::size_of::<ReadUsnJournalData>() as DWORD,
+                    out.as_mut_ptr() as *mut core::ffi::c_void,
+                    out.len() as DWORD,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                );
+                println!(
+                    "{root} READ(jid=0x{jid:x}) => {}",
+                    if ok != 0 { format!("OK next_usn={} bytes={}", u64::from_le_bytes(out[..8].try_into().unwrap()), returned) } else { format!("err={}", GetLastError()) }
+                );
+                CloseHandle(h);
+            }
+        }
+        return;
+    }
+
     // --volg：卷 GUID 路径打开对照（fsutil 可能走 \\?\Volume{guid}\ 而非盘符路径）
     if args.len() >= 2 && args[1] == "--volg" {
         println!("== --volg: 卷 GUID 路径 + QUERY ==");
@@ -416,8 +459,10 @@ fn main() {
                 let end = guid.iter().position(|&c| c == 0).unwrap_or(128);
                 let guid_str: String = String::from_utf16_lossy(&guid[..end]);
                 println!("{root} guid={guid_str}");
-                // GUID 路径尾反斜杠已含，直接开
-                let hw = to_wide(&guid_str);
+                // 卷设备必须去掉尾反斜杠（带反斜杠指向 FS 根，CreateFile 得 err=3）
+                let open_form = guid_str.trim_end_matches('\\').to_string();
+                println!("{root} open-form={open_form}");
+                let hw = to_wide(&open_form);
                 let h = CreateFileW(
                     hw.as_ptr(),
                     GENERIC_READ,

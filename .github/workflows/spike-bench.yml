@@ -102,6 +102,39 @@ jobs:
         working-directory: core
         continue-on-error: true
 
+      - name: WdFilter 终局实验 (排除路径/实时开关/SYSTEM/rdbypass/volg修复)
+        shell: pwsh
+        run: |
+          $spike = "$(Get-Location)\core\target\release\spike-usn.exe"
+          "=== [A] 基线 probe ===" | Out-File wd-test.txt -Encoding utf8
+          & $spike --probe 2>&1 | Out-File wd-test.txt -Append -Encoding utf8
+          "=== [B] Defender 排除(仓库目录+进程名)后 probe ===" | Out-File wd-test.txt -Append -Encoding utf8
+          Add-MpPreference -ExclusionPath (Get-Location).Path -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionProcess "spike-usn.exe" -ErrorAction SilentlyContinue
+          & $spike --probe 2>&1 | Out-File wd-test.txt -Append -Encoding utf8
+          "=== [C] DisableRealtimeMonitoring=true 后 probe ===" | Out-File wd-test.txt -Append -Encoding utf8
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+          & $spike --probe 2>&1 | Out-File wd-test.txt -Append -Encoding utf8
+          "=== [D] SYSTEM 令牌跑 probe (schtasks) ===" | Out-File wd-test.txt -Append -Encoding utf8
+          $bat = "$env:TEMP\sys-probe.bat"
+          "@echo off`r`n`"$spike`" --probe > `"$env:TEMP\sys-probe-out.txt`" 2>&1" | Out-File $bat -Encoding ascii
+          schtasks /create /f /tn usnsysprobe /tr "$bat" /sc once /st 23:59 /ru SYSTEM /rl HIGHEST 2>&1 | Out-File wd-test.txt -Append -Encoding utf8
+          schtasks /run /tn usnsysprobe 2>&1 | Out-File wd-test.txt -Append -Encoding utf8
+          Start-Sleep -Seconds 10
+          Get-Content "$env:TEMP\sys-probe-out.txt" -ErrorAction SilentlyContinue | Out-File wd-test.txt -Append -Encoding utf8
+          schtasks /delete /f /tn usnsysprobe 2>&1 | Out-Null
+          "=== [E] rdbypass (READ 直调，jid 取自 fsutil) ===" | Out-File wd-test.txt -Append -Encoding utf8
+          $q = (fsutil usn queryjournal C: | Out-String)
+          if ($q -match "Usn Journal ID\s*:\s*(0x[0-9a-fA-F]+)") {
+            & $spike --rdbypass $Matches[1] 2>&1 | Out-File wd-test.txt -Append -Encoding utf8
+          } else { "fsutil queryjournal 未能解析 jid: $q" | Out-File wd-test.txt -Append -Encoding utf8 }
+          "=== [F] volg 修复版 (GUID 去尾反斜杠) ===" | Out-File wd-test.txt -Append -Encoding utf8
+          & $spike --volg 2>&1 | Out-File wd-test.txt -Append -Encoding utf8
+          "=== [G] 恢复实时保护 ===" | Out-File wd-test.txt -Append -Encoding utf8
+          Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue
+          "RealTime=$((Get-MpComputerStatus).RealTimeProtectionEnabled)" | Out-File wd-test.txt -Append -Encoding utf8
+        continue-on-error: true
+
       - name: T2 全量枚举 C:\ + 检索基准
         shell: pwsh
         run: |
@@ -161,7 +194,7 @@ jobs:
           git rm -rf --quiet . 2>$null
           $stamp = Get-Date -Format "yyyy-MM-dd_HH-mm-ss"
           New-Item -ItemType Directory -Force -Path $stamp | Out-Null
-          foreach ($f in @("core\bench-output.txt","core\bench-synth.txt","core\monitor-output.txt","env-baseline.txt","deep-probe.txt")) {
+          foreach ($f in @("core\bench-output.txt","core\bench-synth.txt","core\monitor-output.txt","env-baseline.txt","deep-probe.txt","wd-test.txt")) {
             if (Test-Path $f) { Copy-Item $f "$stamp\" }
           }
           Set-Content -Path "RUN-INFO.txt" -Value "run_id=$env:GITHUB_RUN_ID sha=$env:GITHUB_SHA time=$stamp"
