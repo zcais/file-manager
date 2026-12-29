@@ -346,6 +346,13 @@ fn fmt(n: usize) -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // 启用 SeManageVolumePrivilege：QUERY/ENUM/CREATE 系 FSCTL 需要特权「已启用」而非仅「持有」。
+    // 这就是 fsutil 永远成功而其他进程失败的根源——fsutil 启动时启用令牌中的全部特权。
+    match monitor::enable_manage_volume_privilege() {
+        Ok(()) => println!("[priv] SeManageVolumePrivilege 已启用"),
+        Err(1300) => println!("[priv] 令牌不含 SeManageVolumePrivilege（非管理员，READ 之外将受限）"),
+        Err(e) => println!("[priv] 启用失败 err={e}（继续执行）"),
+    }
     if args.len() < 2 {
         eprintln!("用法：spike-usn <卷根> [-i]");
         std::process::exit(1);

@@ -103,6 +103,65 @@ pub struct JournalState {
     pub next_usn: u64,
 }
 
+/// 启用 SeManageVolumePrivilege（执行卷维护任务）——QUERY/ENUM/CREATE 系 FSCTL 要求该特权
+/// 处于「已启用」状态（令牌默认「持有但禁用」；fsutil 启动时会启用全部特权，故对照永远成功）
+pub fn enable_manage_volume_privilege() -> Result<(), DWORD> {
+    const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002;
+    const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const ERROR_NOT_ALL_ASSIGNED: u32 = 1300;
+
+    #[repr(C)]
+    struct TokPrivOneLuid {
+        PrivilegeCount: u32,
+        Luid: u64,
+        Attributes: u32,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(proc_handle: isize, desired: u32, tok: *mut isize) -> i32;
+        fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut u64) -> i32;
+        fn AdjustTokenPrivileges(
+            tok: isize,
+            disable_all: i32,
+            new_state: *const TokPrivOneLuid,
+            buf_len: u32,
+            prev: *mut core::ffi::c_void,
+            ret_len: *mut u32,
+        ) -> i32;
+    }
+
+    unsafe {
+        let mut tok: isize = 0;
+        if OpenProcessToken(-1isize, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut tok) == 0 {
+            return Err(GetLastError());
+        }
+        let name = to_wide("SeManageVolumePrivilege");
+        let mut luid: u64 = 0;
+        if LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) == 0 {
+            let e = GetLastError();
+            CloseHandle(tok as *mut core::ffi::c_void);
+            return Err(e);
+        }
+        let tp = TokPrivOneLuid { PrivilegeCount: 1, Luid: luid, Attributes: SE_PRIVILEGE_ENABLED };
+        let mut prev = [0u8; 64];
+        let mut ret_len: u32 = 0;
+        if AdjustTokenPrivileges(tok, 0, &tp, 64, prev.as_mut_ptr() as *mut core::ffi::c_void, &mut ret_len) == 0 {
+            let e = GetLastError();
+            CloseHandle(tok as *mut core::ffi::c_void);
+            return Err(e);
+        }
+        let e = GetLastError();
+        CloseHandle(tok as *mut core::ffi::c_void);
+        if e == ERROR_NOT_ALL_ASSIGNED {
+            // 令牌根本不含该特权（非管理员）——保持原错误码语义
+            return Err(ERROR_NOT_ALL_ASSIGNED);
+        }
+        Ok(())
+    }
+}
+
 /// QUERY journal：返回 (journal_id, next_usn)；err=1 表示 journal 不存在
 pub fn query_journal(h: HANDLE) -> Result<JournalState, DWORD> {
     let mut returned: DWORD = 0;
