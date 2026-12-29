@@ -1,5 +1,5 @@
 name: spike-bench
-# r8: 特权启用决胜轮（SeManageVolumePrivilege）
+# r9: monitor-demo 特权版 + runner 特权缺失结论留档（runner 无法验证特权理论，决胜在用户机）
 
 on:
   workflow_dispatch:
