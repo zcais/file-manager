@@ -19,6 +19,7 @@ export interface ChildRow {
   is_dir: boolean;
   size: number;
   mtime: number;
+  items: number | null; // 目录直接子项数（文件为 null）
 }
 
 export interface IndexStatus {

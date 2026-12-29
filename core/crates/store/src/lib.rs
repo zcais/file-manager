@@ -170,7 +170,38 @@ impl Store {
         )
     }
 
-    /// 目录浏览：按 parent_frn 列出直接子项（目录在前，各按名称排序）
+    /// 目录浏览：按 parent_frn 列出直接子项（目录在前，各按名称排序）。
+    /// count 列 = 目录的直接子项数（一次 LEFT JOIN 聚合，消灭 N+1 查询）
+    pub fn list_children_counts(
+        &self,
+        parent_frn: u64,
+    ) -> rusqlite::Result<Vec<(Row, Option<i64>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.frn,f.parent_frn,f.name,f.attrs,f.size,f.mtime,
+                    (SELECT COUNT(*) FROM files c WHERE c.volume_id=f.volume_id AND c.parent_frn=f.frn)
+             FROM files f
+             WHERE f.volume_id=?1 AND f.parent_frn=?2
+             ORDER BY (f.attrs & 0x10) DESC, f.name COLLATE BINARY ASC",
+        )?;
+        let mut rows = stmt.query(params![self.volume_id, parent_frn as i64])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push((
+                Row {
+                    frn: r.get::<_, i64>(0)? as u64,
+                    parent_frn: r.get::<_, i64>(1)? as u64,
+                    name: r.get(2)?,
+                    is_dir: r.get::<_, i64>(3)? & 0x10 != 0,
+                    size: r.get::<_, i64>(4)? as u64,
+                    mtime: r.get::<_, i64>(5)? as u64,
+                },
+                r.get::<_, Option<i64>>(6)?,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// 目录浏览：按 parent_frn 列出直接子项（目录在前，各按名称排序））
     pub fn list_children(&self, parent_frn: u64) -> rusqlite::Result<Vec<Row>> {
         let mut stmt = self.conn.prepare(
             "SELECT frn,parent_frn,name,attrs,size,mtime FROM files

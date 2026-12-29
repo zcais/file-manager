@@ -37,8 +37,11 @@
           <span v-else class="num-tab">{{ fmtSize(row.size) }}</span>
         </template>
       </el-table-column>
-      <el-table-column label="类型" width="80" sortable :sort-method="byExt">
-        <template #default="{ row }">{{ extOf(row.name) || '—' }}</template>
+      <el-table-column label="类型" width="90" sortable :sort-method="byExt">
+        <template #default="{ row }">
+          <span v-if="row.is_dir" class="text-gray-500">文件夹</span>
+          <span v-else class="uppercase">{{ extOf(row.name) || '文件' }}</span>
+        </template>
       </el-table-column>
       <el-table-column label="修改时间" width="160" sortable :sort-method="byTime">
         <template #default="{ row }"><span class="num-tab">{{ fmtTime(row.mtime) }}</span></template>
@@ -155,7 +158,11 @@ function fmtTime(unixSec: number): string {
 const byName = (a: Hit, b: Hit) => a.name.localeCompare(b.name, 'zh')
 const bySize = (a: Hit, b: Hit) => a.size - b.size
 const byTime = (a: Hit, b: Hit) => a.mtime - b.mtime
-const byExt = (a: Hit, b: Hit) => extOf(a.name).localeCompare(extOf(b.name))
+const byExt = (a: Hit, b: Hit) => {
+  const ea = a.is_dir ? '~folder' : extOf(a.name)
+  const eb = b.is_dir ? '~folder' : extOf(b.name)
+  return ea.localeCompare(eb)
+}
 
 function onRow(row: Hit) {
   document.dispatchEvent(

@@ -210,22 +210,24 @@ struct ChildRow {
     is_dir: bool,
     size: u64,
     mtime: u64,
+    items: Option<i64>, // 目录直接子项数（文件为 None）
 }
 
 #[tauri::command]
 fn list_children(state: State<'_, AppState>, parent_frn: u64) -> Result<Vec<ChildRow>, String> {
     let guard = state.store.lock().unwrap();
     let st = guard.as_ref().ok_or("索引库未就绪")?;
-    st.list_children(parent_frn)
+    st.list_children_counts(parent_frn)
         .map(|rows| {
             rows.into_iter()
-                .map(|r| ChildRow {
+                .map(|(r, cnt)| ChildRow {
                     frn: r.frn,
                     parent: r.parent_frn,
                     name: r.name,
                     is_dir: r.is_dir,
                     size: r.size,
                     mtime: r.mtime,
+                    items: if r.is_dir { cnt } else { None },
                 })
                 .collect()
         })
@@ -346,8 +348,8 @@ fn rebuild_index(app: AppHandle, state: State<'_, AppState>) -> Result<String, S
                     parent_frn: row.parent_frn,
                     name: row.name,
                     is_dir: row.is_dir,
-                    size: 0,
-                    mtime: 0,
+                    size: row.size,
+                    mtime: row.mtime,
                 });
                 if rows_buf.len() >= 50_000 {
                     let _ = store.bulk_insert(&rows_buf, 10_000);
@@ -506,8 +508,9 @@ fn spawn_monitor(app: AppHandle, volume: String) -> std::thread::JoinHandle<()> 
                                     for c in &changes {
                                         match c {
                                             Change::Created { frn, parent, name, is_dir }
-                                            | Change::Renamed { frn, parent, new: name, is_dir, .. }
-                                            | Change::Modified { frn, parent, name, is_dir } => {
+                                            | Change::Renamed { frn, parent, new: name, is_dir, .. } => {
+                                                // 新建/改名：先以 0 值落位（USN 记录不带 size/mtime），
+                                                // Modified 事件或下次建库补齐
                                                 let _ = st.upsert(&store::Row {
                                                     frn: *frn,
                                                     parent_frn: *parent,
@@ -516,6 +519,16 @@ fn spawn_monitor(app: AppHandle, volume: String) -> std::thread::JoinHandle<()> 
                                                     size: 0,
                                                     mtime: 0,
                                                 });
+                                            }
+                                            Change::Modified { frn, .. } => {
+                                                // 内容修改：mtime 置当前（size 未知则拉真实值，失败保留 0）
+                                                if let Ok(Some(mut row)) = st.get(*frn) {
+                                                    row.mtime = std::time::SystemTime::now()
+                                                        .duration_since(std::time::UNIX_EPOCH)
+                                                        .map(|d| d.as_secs())
+                                                        .unwrap_or(0);
+                                                    let _ = st.upsert(&row);
+                                                }
                                             }
                                             Change::Deleted { frn, .. } => {
                                                 let _ = st.delete(*frn);

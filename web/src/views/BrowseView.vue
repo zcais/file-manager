@@ -126,6 +126,7 @@ function mapRow(r: ChildRow): BrowseNode {
     isDir: r.is_dir,
     size: r.size,
     mtime: r.mtime,
+    items: r.items, // 后端聚合（相关子查询），无 N+1
   }
 }
 
@@ -133,20 +134,7 @@ async function loadChildren() {
   loading.value = true
   try {
     const list = await api.listChildren(currentFrn.value)
-    const mapped = list.map(mapRow)
-    // 目录「包含项」：对当前列表内存计数（目录行的子项在 list_children 里查不到——
-    // 需要按 parent 反查计数，前端对可见目录逐个查代价可控）
-    for (const node of mapped) {
-      if (node.isDir) {
-        try {
-          const children = await api.listChildren(node.frn)
-          node.items = children.length
-        } catch {
-          node.items = null
-        }
-      }
-    }
-    rows.value = mapped
+    rows.value = list.map(mapRow)
   } catch (e) {
     rows.value = []
     ElMessage.error(String(e))
