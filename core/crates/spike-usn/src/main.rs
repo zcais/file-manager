@@ -413,7 +413,7 @@ fn main() {
             return;
         }
         unsafe {
-            for root in ["C:\\"] {
+            for root in ["C:\\", "D:\\"] {
                 let h = open_volume(root);
                 if h == INVALID_HANDLE_VALUE {
                     println!("{root} open err={}", GetLastError());

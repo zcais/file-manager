@@ -130,6 +130,7 @@ pub fn enable_manage_volume_privilege() -> Result<(), DWORD> {
             prev: *mut core::ffi::c_void,
             ret_len: *mut u32,
         ) -> i32;
+        fn SetLastError(code: u32);
     }
 
     unsafe {
@@ -147,6 +148,7 @@ pub fn enable_manage_volume_privilege() -> Result<(), DWORD> {
         let tp = TokPrivOneLuid { PrivilegeCount: 1, Luid: luid, Attributes: SE_PRIVILEGE_ENABLED };
         let mut prev = [0u8; 64];
         let mut ret_len: u32 = 0;
+        SetLastError(0); // 清残留——AdjustTokenPrivileges 成功时可能留下旧值 1300 造成误报
         if AdjustTokenPrivileges(tok, 0, &tp, 64, prev.as_mut_ptr() as *mut core::ffi::c_void, &mut ret_len) == 0 {
             let e = GetLastError();
             CloseHandle(tok as *mut core::ffi::c_void);
@@ -163,7 +165,11 @@ pub fn enable_manage_volume_privilege() -> Result<(), DWORD> {
 }
 
 /// QUERY journal：返回 (journal_id, next_usn)；err=1 表示 journal 不存在
-pub fn query_journal(h: HANDLE) -> Result<JournalState, DWORD> {
+///
+/// USN 门禁（实测 2026-12）：QUERY 在多数非 fsutil 进程被系统拦为 err=1，
+/// 而 READ(46) 完全开放、fsutil usn queryjournal 有映像级豁免——故 QUERY 失败时
+/// 自动降级为 fsutil 解析（非管理员可用），保证增量监听链路始终可用。
+pub fn query_journal(h: HANDLE, root: &str) -> Result<JournalState, DWORD> {
     let mut returned: DWORD = 0;
     let mut out = [0u8; 64];
     let ok = unsafe {
@@ -179,12 +185,85 @@ pub fn query_journal(h: HANDLE) -> Result<JournalState, DWORD> {
         )
     };
     if ok == 0 {
-        return Err(unsafe { GetLastError() });
+        let e = unsafe { GetLastError() };
+        if e == 1 {
+            // USN 门禁：QUERY 被拦 → fsutil 兜底（见上）
+            if let Some(s) = query_journal_via_fsutil(root) {
+                return Ok(s);
+            }
+        }
+        return Err(e);
     }
     Ok(JournalState {
         journal_id: u64::from_le_bytes(out[..8].try_into().unwrap()),
         next_usn: u64::from_le_bytes(out[8..16].try_into().unwrap()),
     })
+}
+
+/// fsutil 兜底：`fsutil usn queryjournal <vol>` 有映像级豁免（实测），解析其输出前两个
+/// 16 进制数（Usn Journal ID、Next Usn——字段顺序在各版本稳定）。返回 None 表示解析失败。
+fn query_journal_via_fsutil(root: &str) -> Option<JournalState> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    let vol = root.trim_end_matches('\\').trim_end_matches(':');
+    let out = Command::new("fsutil")
+        .args(["usn", "queryjournal", &format!("{vol}:")])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()
+        .ok()?;
+    // 系统中文系统输出 GBK；英文/UTF-8 输出 ASCII——两种解码都试，hex 部分不受影响
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let text = if out.stdout.iter().any(|&b| b == 0) || text.contains('\u{fffd}') {
+        decode_gbk(&out.stdout).unwrap_or(text)
+    } else {
+        text
+    };
+    // 抓所有 0x 开头的 64 位 hex，前两个依次为 Journal ID、Next Usn
+    let mut vals = [0u64; 2];
+    let mut n = 0;
+    for tok in text.split(|c: char| c == ':' || c == '\n' || c == '\r') {
+        let t = tok.trim();
+        if let Some(hex) = t.strip_prefix("0x") {
+            let hex: String = hex.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+            if hex.len() >= 8 {
+                if let Ok(v) = u64::from_str_radix(&hex, 16) {
+                    vals[n] = v;
+                    n += 1;
+                    if n == 2 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if n == 2 {
+        Some(JournalState { journal_id: vals[0], next_usn: vals[1] })
+    } else {
+        None
+    }
+}
+
+/// GBK → UTF-16 解码（Windows 多字节码页 936，仅处理 fsutil 输出这种短文本）
+fn decode_gbk(bytes: &[u8]) -> Option<String> {
+    const CP_GBK: u32 = 936;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(
+            codepage: u32, flags: u32, src: *const u8, src_len: i32, dst: *mut u16, dst_len: i32,
+        ) -> i32;
+    }
+    unsafe {
+        let need = MultiByteToWideChar(CP_GBK, 0, bytes.as_ptr(), bytes.len() as i32, std::ptr::null_mut(), 0);
+        if need <= 0 {
+            return None;
+        }
+        let mut w = vec![0u16; need as usize];
+        let got = MultiByteToWideChar(CP_GBK, 0, bytes.as_ptr(), bytes.len() as i32, w.as_mut_ptr(), need);
+        if got <= 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&w[..got as usize]))
+    }
 }
 
 /// MFT 全量枚举入口（冷启动建库存根：FRN→parent/name/attrs）
@@ -256,21 +335,24 @@ pub enum Change {
 /// 读取一批变更直到游标追平（bytes_to_wait=0 非阻塞轮询模式）
 /// 返回 (本批变更, 新游标)
 pub fn read_changes(h: HANDLE, js: &JournalState, max: usize) -> Result<(Vec<Change>, u64), DWORD> {
+    // 正确布局（8 字节自然对齐，56 字节；与 read-verify 实测成功的 --rdbypass 同款）：
+    // {StartUsn:u64, ReasonMask:u32, ReturnBytesOnReturn:u32, BytesToWaitFor:u64, Timeout:u64, JournalId:u64}
     #[repr(C)]
     struct Rud {
-        bytes_to_wait: u64,
-        journal_id: u64,
         start_usn: u64,
         reason_mask: u32,
-        _pad: u32,
+        bytes_on_return: u32,
+        bytes_to_wait: u64,
+        timeout: u64,
+        journal_id: u64,
     }
-    // reason_mask=0xC0000000|0x000001FF|0x0000_000E|... 取常用事件；0 = 全部
     let mut rud = Rud {
-        bytes_to_wait: 0,
-        journal_id: js.journal_id,
         start_usn: js.next_usn,
-        reason_mask: 0, // 0 = 接收全部 reason
-        _pad: 0,
+        reason_mask: 0xFFFF_FFFF, // 全部 reason（0 = 不报任何变更——实测踩坑）
+        bytes_on_return: 0,
+        bytes_to_wait: 0, // 非阻塞轮询
+        timeout: 0,
+        journal_id: js.journal_id,
     };
     let mut out = vec![0u8; 1 << 20];
     let mut returned: DWORD = 0;

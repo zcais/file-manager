@@ -13,17 +13,18 @@ fn main() {
         Err(e) => println!("[priv] 启用失败 err={e}"),
     }
 
-    // 监听走零特权句柄（USN QUERY/READ 无需管理员）；全量枚举才需要 GENERIC_READ
-    let h = match monitor::open_volume_ro(root) {
+    // 门禁实测（2026-12）：READ 需要 GENERIC_READ 句柄（零特权句柄被拦 err=1）；
+    // QUERY 被门禁拦时由 fsutil-fallback 兜底。GENERIC_READ 开卷需管理员。
+    let h = match monitor::open_volume(root) {
         Ok(h) => h,
         Err(e) => {
-            eprintln!("打开卷失败 err={e}");
+            eprintln!("打开卷失败 err={e}（READ 需管理员权限的 GENERIC_READ 句柄）");
             std::process::exit(2);
         }
     };
 
     // 1) 游标取当前值（演示从「现在」开始监听，不做历史回放）
-    let js = match monitor::query_journal(h) {
+    let js = match monitor::query_journal(h, root) {
         Ok(js) => js,
         Err(e) => {
             eprintln!("QUERY journal 失败 err={e}");
