@@ -1,0 +1,290 @@
+// T4 USN 增量监听：FSCTL_READ_USN_JOURNAL 游标循环 + Reason 分类 + FRN 路径重建
+// 依赖 kernel32 裸 FFI（与 spike 同策略，量产期迁 windows crate）
+use std::ffi::c_void;
+
+type HANDLE = *mut c_void;
+type DWORD = u32;
+type BOOL = i32;
+const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
+const GENERIC_READ: DWORD = 0x8000_0000;
+const FILE_SHARE_READ: DWORD = 1;
+const FILE_SHARE_WRITE: DWORD = 2;
+const OPEN_EXISTING: DWORD = 3;
+
+// CTL_CODE(0x09, 36/44/38, METHOD_BUFFERED, FILE_ANY_ACCESS)
+const FSCTL_QUERY_USN_JOURNAL: DWORD = 0x0009_0090;
+const FSCTL_ENUM_USN_DATA: DWORD = 0x0009_00b0;
+const FSCTL_READ_USN_JOURNAL: DWORD = 0x0009_00bb; // 功能号 47
+
+const REC_HEADER: usize = 60;
+const ATTR_DIR: u32 = 0x0000_0010;
+
+// USN_REASON 位（文档化值；过滤策略按产品需求三类分）
+const R_FILE_CREATE: u32 = 0x0000_0100; // USN_REASON_FILE_CREATE
+const R_FILE_DELETE: u32 = 0x0000_0200; // USN_REASON_FILE_DELETE
+const R_RENAME_NEW: u32 = 0x0000_0001; // USN_REASON_RENAME_NEW_NAME
+const R_DATA_OVERWRITE: u32 = 0x0000_0040; // USN_REASON_DATA_OVERWRITE
+const R_DATA_EXTEND: u32 = 0x0000_0080; // USN_REASON_DATA_EXTEND
+const R_CLOSE: u32 = 0x8000_0000; // USN_REASON_CLOSE（写完成标志）
+
+#[repr(C)]
+struct ReadUsnJournalData {
+    start_usn: u64,
+    reason_mask: u32,
+    _pad: u32,
+    bytes_to_wait_for: u64,
+    timeout: u64,
+    _pad2: u64,
+}
+const _: fn() = || {
+    let _ = std::mem::size_of::<ReadUsnJournalData>(); // 布局保留参考（实际读取走 read_changes 内的 Rud）
+};
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateFileW(
+        lpfilename: *const u16,
+        dwdesiredaccess: DWORD,
+        dwsharemode: DWORD,
+        lpsecurityattributes: *mut c_void,
+        dwcreationdisposition: DWORD,
+        dwflagsandattributes: DWORD,
+        htemplatefile: HANDLE,
+    ) -> HANDLE;
+    fn DeviceIoControl(
+        hdevice: HANDLE,
+        dwiocontrolcode: DWORD,
+        lpinbuffer: *mut c_void,
+        ninbuffersize: DWORD,
+        lpoutbuffer: *mut c_void,
+        noutbuffersize: DWORD,
+        lpbytesreturned: *mut DWORD,
+        loverlapped: *mut c_void,
+    ) -> BOOL;
+    fn CloseHandle(hobject: HANDLE) -> BOOL;
+    fn GetLastError() -> DWORD;
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn open_volume(root: &str) -> Result<HANDLE, DWORD> {
+    open_volume_with(root, GENERIC_READ)
+}
+
+/// 零特权打开（USN 查询/读取不需要管理员，MSDN：access=0 即可）
+pub fn open_volume_ro(root: &str) -> Result<HANDLE, DWORD> {
+    open_volume_with(root, 0)
+}
+
+fn open_volume_with(root: &str, access: DWORD) -> Result<HANDLE, DWORD> {
+    let path = to_wide(&format!("\\\\.\\{}", root.trim_end_matches('\\')));
+    let h = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        Err(unsafe { GetLastError() })
+    } else {
+        Ok(h)
+    }
+}
+
+pub struct JournalState {
+    pub journal_id: u64,
+    pub next_usn: u64,
+}
+
+/// QUERY journal：返回 (journal_id, next_usn)；err=1 表示 journal 不存在
+pub fn query_journal(h: HANDLE) -> Result<JournalState, DWORD> {
+    let mut returned: DWORD = 0;
+    let mut out = [0u8; 64];
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            FSCTL_QUERY_USN_JOURNAL,
+            std::ptr::null_mut(),
+            0,
+            out.as_mut_ptr() as *mut c_void,
+            64,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(unsafe { GetLastError() });
+    }
+    Ok(JournalState {
+        journal_id: u64::from_le_bytes(out[..8].try_into().unwrap()),
+        next_usn: u64::from_le_bytes(out[8..16].try_into().unwrap()),
+    })
+}
+
+/// MFT 全量枚举入口（冷启动建库存根：FRN→parent/name/attrs）
+pub fn enum_mft(h: HANDLE, visit: &mut dyn FnMut(u64, u64, &[u16], bool)) -> Result<(), DWORD> {
+    #[repr(C)]
+    struct Med {
+        start: u64,
+        major: DWORD,
+        minor: DWORD,
+    }
+    let mut med = Med { start: 0, major: 2, minor: 0 };
+    let mut out = vec![0u8; 16 << 20];
+    let mut returned: DWORD = 0;
+    unsafe {
+        loop {
+            let ok = DeviceIoControl(
+                h,
+                FSCTL_ENUM_USN_DATA,
+                &mut med as *mut Med as *mut c_void,
+                std::mem::size_of::<Med>() as DWORD,
+                out.as_mut_ptr() as *mut c_void,
+                out.len() as DWORD,
+                &mut returned,
+                std::ptr::null_mut(),
+            );
+            if ok == 0 {
+                return Err(GetLastError());
+            }
+            if returned <= 8 {
+                return Ok(());
+            }
+            let mut p = 8usize;
+            while p + REC_HEADER <= returned as usize {
+                let rec_len = u32::from_le_bytes(out[p..p + 4].try_into().unwrap()) as usize;
+                if rec_len == 0 || rec_len < REC_HEADER {
+                    break;
+                }
+                let frn = u64::from_le_bytes(out[p + 8..p + 16].try_into().unwrap()) & 0x0000_FFFF_FFFF_FFFF;
+                let parent = u64::from_le_bytes(out[p + 16..p + 24].try_into().unwrap());
+                let attrs = u32::from_le_bytes(out[p + 52..p + 56].try_into().unwrap());
+                let name_bytes = u16::from_le_bytes(out[p + 56..p + 58].try_into().unwrap()) as usize;
+                let name_off = u16::from_le_bytes(out[p + 58..p + 60].try_into().unwrap()) as usize;
+                let end = p + name_off + name_bytes;
+                if name_bytes > 0 && end <= returned as usize {
+                    let chars = &out[p + name_off..end];
+                    let wide: Vec<u16> = chars
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
+                        .collect();
+                    visit(frn, parent, &wide, attrs & ATTR_DIR != 0);
+                }
+                p += rec_len;
+            }
+            med.start = u64::from_le_bytes(out[..8].try_into().unwrap());
+        }
+    }
+}
+
+/// 一条 USN 变更（语义已归并：创建/删除/改名/内容变更）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    Created { frn: u64, parent: u64, name: String, is_dir: bool },
+    Deleted { frn: u64, parent: u64, name: String, is_dir: bool },
+    Renamed { frn: u64, parent: u64, old: String, new: String, is_dir: bool },
+    Modified { frn: u64, parent: u64, name: String, is_dir: bool },
+    JournalWrap, // 日志溢出/游标失效信号（上层触发全量重建）
+}
+
+/// 读取一批变更直到游标追平（bytes_to_wait=0 非阻塞轮询模式）
+/// 返回 (本批变更, 新游标)
+pub fn read_changes(h: HANDLE, js: &JournalState, max: usize) -> Result<(Vec<Change>, u64), DWORD> {
+    #[repr(C)]
+    struct Rud {
+        bytes_to_wait: u64,
+        journal_id: u64,
+        start_usn: u64,
+        reason_mask: u32,
+        _pad: u32,
+    }
+    // reason_mask=0xC0000000|0x000001FF|0x0000_000E|... 取常用事件；0 = 全部
+    let mut rud = Rud {
+        bytes_to_wait: 0,
+        journal_id: js.journal_id,
+        start_usn: js.next_usn,
+        reason_mask: 0, // 0 = 接收全部 reason
+        _pad: 0,
+    };
+    let mut out = vec![0u8; 1 << 20];
+    let mut returned: DWORD = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            FSCTL_READ_USN_JOURNAL,
+            &mut rud as *mut Rud as *mut c_void,
+            std::mem::size_of::<Rud>() as DWORD,
+            out.as_mut_ptr() as *mut c_void,
+            out.len() as DWORD,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(unsafe { GetLastError() });
+    }
+    let next_usn = u64::from_le_bytes(out[..8].try_into().unwrap());
+    let mut changes = Vec::new();
+    let mut p = 8usize;
+    while p + REC_HEADER <= returned as usize && changes.len() < max {
+        let rec_len = u32::from_le_bytes(out[p..p + 4].try_into().unwrap()) as usize;
+        if rec_len == 0 || rec_len < REC_HEADER {
+            break;
+        }
+        let reason = u32::from_le_bytes(out[p + 40..p + 44].try_into().unwrap());
+        let frn = u64::from_le_bytes(out[p + 8..p + 16].try_into().unwrap()) & 0x0000_FFFF_FFFF_FFFF;
+        let parent = u64::from_le_bytes(out[p + 16..p + 24].try_into().unwrap());
+        let attrs = u32::from_le_bytes(out[p + 52..p + 56].try_into().unwrap());
+        let is_dir = attrs & ATTR_DIR != 0;
+        let name_bytes = u16::from_le_bytes(out[p + 56..p + 58].try_into().unwrap()) as usize;
+        let name_off = u16::from_le_bytes(out[p + 58..p + 60].try_into().unwrap()) as usize;
+        let mut name = String::new();
+        let end = p + name_off + name_bytes;
+        if name_bytes > 0 && end <= returned as usize {
+            let wide: Vec<u16> = out[p + name_off..end]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            name = String::from_utf16_lossy(&wide);
+        }
+        // 语义归并：RENAME_NEW + 同 FRN 前后记录是改名；只有 DELETE；只有 CREATE；数据类=Modified
+        // CLOSE 位是「写完成」标志，剥离后再分类
+        let r = reason & !R_CLOSE;
+        let chg = if r & R_RENAME_NEW != 0 {
+            // 改名事件里名字是新名；旧名在同 FRN 的 RENAME_OLD 记录（spike 阶段简化：新名即现名）
+            Change::Renamed {
+                frn,
+                parent,
+                old: String::new(),
+                new: name,
+                is_dir,
+            }
+        } else if r & R_FILE_DELETE != 0 {
+            Change::Deleted { frn, parent, name, is_dir }
+        } else if r & R_FILE_CREATE != 0 {
+            Change::Created { frn, parent, name, is_dir }
+        } else if r & (R_DATA_OVERWRITE | R_DATA_EXTEND) != 0 {
+            Change::Modified { frn, parent, name, is_dir }
+        } else {
+            // 其余 reason（属性变更等）spike 阶段忽略
+            p += rec_len;
+            continue;
+        };
+        changes.push(chg);
+        p += rec_len;
+    }
+    Ok((changes, next_usn))
+}
+
+pub fn close_handle(h: HANDLE) {
+    unsafe {
+        CloseHandle(h);
+    }
+}
