@@ -18,8 +18,8 @@
         <el-descriptions-item label="路径">
           <span class="text-xs break-all">{{ file.path }}</span>
         </el-descriptions-item>
-        <el-descriptions-item label="大小">{{ file.sizeMB.toFixed(1) }} MB</el-descriptions-item>
-        <el-descriptions-item label="修改时间">{{ file.mtime }}</el-descriptions-item>
+        <el-descriptions-item label="大小">{{ fmtSize(file.size ?? (file.sizeMB ? file.sizeMB * 1048576 : 0)) }}</el-descriptions-item>
+        <el-descriptions-item label="修改时间">{{ fmtTime(file.mtime) }}</el-descriptions-item>
         <el-descriptions-item label="硬链接数">{{ file.links }}（同 FRN 路径）</el-descriptions-item>
         <el-descriptions-item label="来源">{{ file.source ?? '本机' }}</el-descriptions-item>
         <el-descriptions-item label="标签">
@@ -50,4 +50,23 @@ import type { FileHit } from '../mock/data'
 
 defineProps<{ file: FileHit }>()
 const emit = defineEmits<{ (e: 'close'): void; (e: 'go-versions'): void }>()
+
+// 真实数据（BrowseView/SearchView dispatch）：size=字节、mtime=Unix 秒；
+// mock 数据：sizeMB=MB、mtime=字符串。双格式兼容
+function fmtSize(bytes: number): string {
+  if (!bytes) return '—'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let v = bytes
+  let i = 0
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024
+    i++
+  }
+  return `${v >= 100 ? Math.round(v) : v.toFixed(1)} ${units[i]}`
+}
+function fmtTime(t: number | string): string {
+  if (typeof t === 'string') return t
+  if (!t) return '—'
+  return new Date(t * 1000).toLocaleString('zh-CN', { hour12: false })
+}
 </script>

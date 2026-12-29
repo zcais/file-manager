@@ -556,10 +556,10 @@ fn walk_tree(
         fn FindClose(h: HANDLE) -> i32;
     }
     const FIND_FIRST_EX_LARGE_FETCH: u32 = 2;
-    // 实测校准偏移（2026-12-29 探针 wfd_calib.rs 对真实文件逐字节比对得出；
-    // 与 MSDN 文档差 4 字节——LARGE_FETCH 下 attrs 后有 4 字节保留）：
-    // attrs@0(u32), wtime@24(u64 FILETIME), sizeLow@32, sizeHigh@36, name@48(260 u16)
-    const WFD_LEN: usize = 596;
+    // WIN32_FIND_DATAW 标准布局（wfd_dump.rs 对 131072 字节文件全 hex dump 实证，
+    // 2026-12-29：此前「+4 偏移」是校准探针 1 字节步进读法的误判）：
+    // attrs@0(u32), ctime@4, atime@12, wtime@20(u64), sizeLow@28, sizeHigh@32, name@44(260 u16)
+    const WFD_LEN: usize = 592;
 
     let counter = AtomicU64::new(1); // 合成 FRN 计数
     let total = std::sync::atomic::AtomicUsize::new(0);
@@ -589,16 +589,14 @@ fn walk_tree(
         }
         loop {
             let attrs = u32::from_le_bytes(wfd[0..4].try_into().unwrap());
-            let size_low = u32::from_le_bytes(wfd[32..36].try_into().unwrap()) as u64;
-            let size_high = u32::from_le_bytes(wfd[36..40].try_into().unwrap()) as u64;
-            let size = size_low | (size_high << 32);
-            // wtime@24(u64 FILETIME 100ns 自 1601) → Unix 秒
-            let ft = u64::from_le_bytes(wfd[24..32].try_into().unwrap());
+            let size = u64::from_le_bytes(wfd[28..36].try_into().unwrap());
+            // wtime@20(u64 FILETIME 100ns 自 1601) → Unix 秒
+            let ft = u64::from_le_bytes(wfd[20..28].try_into().unwrap());
             let mtime = if ft >= 116_444_736_000_000_000 { (ft - 116_444_736_000_000_000) / 10_000_000 } else { 0 };
             let name_raw: Vec<u16> = {
                 let mut v = Vec::with_capacity(260);
                 for i in 0..260usize {
-                    let c = u16::from_le_bytes(wfd[48 + i * 2..50 + i * 2].try_into().unwrap());
+                    let c = u16::from_le_bytes(wfd[44 + i * 2..46 + i * 2].try_into().unwrap());
                     if c == 0 {
                         break;
                     }
