@@ -1,0 +1,172 @@
+// T3 infra-store：SQLite 持久化层——WAL、批量写入、流式冷启动、USN 游标断点续传
+use rusqlite::{params, Connection};
+
+/// 一行文件记录（size/mtime 按架构决策只存这里，内存索引不背）
+pub struct Row {
+    pub frn: u64,
+    pub parent_frn: u64,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub mtime: u64,
+}
+
+pub struct Store {
+    conn: Connection,
+    volume_id: i64,
+}
+
+impl Store {
+    /// 打开（或创建）索引库并绑定卷；WAL + 调优 pragma 一次到位
+    pub fn open(db_path: &str, volume_root: &str) -> rusqlite::Result<Self> {
+        let conn = Connection::open(db_path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "cache_size", -65536)?; // 64MB 页缓存
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        Self::migrate(&conn)?;
+        let volume_id = Self::get_or_create_volume(&conn, volume_root)?;
+        Ok(Self { conn, volume_id })
+    }
+
+    /// 迁移：PRAGMA user_version 单调推进，后续加表/加列都在这里追加版本分支
+    fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if v < 1 {
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE IF NOT EXISTS volumes(
+                   id INTEGER PRIMARY KEY,
+                   root TEXT NOT NULL UNIQUE,
+                   journal_id INTEGER NOT NULL DEFAULT 0,
+                   next_usn INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE IF NOT EXISTS files(
+                   volume_id INTEGER NOT NULL,
+                   frn INTEGER NOT NULL,
+                   parent_frn INTEGER NOT NULL,
+                   name TEXT NOT NULL,
+                   attrs INTEGER NOT NULL,
+                   size INTEGER NOT NULL DEFAULT 0,
+                   mtime INTEGER NOT NULL DEFAULT 0,
+                   PRIMARY KEY(volume_id, frn)
+                 ) WITHOUT ROWID;
+                 CREATE INDEX IF NOT EXISTS idx_files_parent ON files(volume_id, parent_frn);
+                 COMMIT;",
+            )?;
+            conn.pragma_update(None, "user_version", 1)?;
+        }
+        Ok(())
+    }
+
+    fn get_or_create_volume(conn: &Connection, root: &str) -> rusqlite::Result<i64> {
+        match conn.query_row("SELECT id FROM volumes WHERE root=?1", params![root], |r| r.get(0)) {
+            Ok(id) => Ok(id),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                conn.execute("INSERT INTO volumes(root) VALUES(?1)", params![root])?;
+                Ok(conn.last_insert_rowid())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 批量写入：每 batch_size 行一个事务（千万级吞吐关键；单行事务会慢百倍）
+    pub fn bulk_insert(&self, rows: &[Row], batch_size: usize) -> rusqlite::Result<()> {
+        let mut i = 0;
+        while i < rows.len() {
+            let end = (i + batch_size).min(rows.len());
+            let tx = self.conn.unchecked_transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT OR REPLACE INTO files(volume_id,frn,parent_frn,name,attrs,size,mtime)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                )?;
+                for r in &rows[i..end] {
+                    stmt.execute(params![
+                        self.volume_id,
+                        r.frn as i64,
+                        r.parent_frn as i64,
+                        r.name,
+                        if r.is_dir { 0x10 } else { 0x20 },
+                        r.size as i64,
+                        r.mtime as i64
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            i = end;
+        }
+        Ok(())
+    }
+
+    /// 流式遍历（冷启动重建内存索引；回调式避免 10M 行中间 Vec）
+    pub fn iter_all(&self, mut f: impl FnMut(Row)) -> rusqlite::Result<()> {
+        let mut stmt = self.conn.prepare(
+            "SELECT frn,parent_frn,name,attrs,size,mtime FROM files WHERE volume_id=?1",
+        )?;
+        let mut rows = stmt.query(params![self.volume_id])?;
+        while let Some(r) = rows.next()? {
+            let attrs: i64 = r.get(3)?;
+            f(Row {
+                frn: r.get::<_, i64>(0)? as u64,
+                parent_frn: r.get::<_, i64>(1)? as u64,
+                name: r.get(2)?,
+                is_dir: attrs & 0x10 != 0,
+                size: r.get::<_, i64>(4)? as u64,
+                mtime: r.get::<_, i64>(5)? as u64,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn count(&self) -> rusqlite::Result<i64> {
+        self.conn.query_row(
+            "SELECT COUNT(*) FROM files WHERE volume_id=?1",
+            params![self.volume_id],
+            |r| r.get(0),
+        )
+    }
+
+    /// USN 增量：单行 upsert（重命名/修改场景）
+    pub fn upsert(&self, r: &Row) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO files(volume_id,frn,parent_frn,name,attrs,size,mtime)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                self.volume_id,
+                r.frn as i64,
+                r.parent_frn as i64,
+                r.name,
+                if r.is_dir { 0x10 } else { 0x20 },
+                r.size as i64,
+                r.mtime as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// USN 增量：删除（引用计数语义在上层判断，存储层只管行）
+    pub fn delete(&self, frn: u64) -> rusqlite::Result<usize> {
+        self.conn.execute(
+            "DELETE FROM files WHERE volume_id=?1 AND frn=?2",
+            params![self.volume_id, frn as i64],
+        )
+    }
+
+    /// 游标持久化：journal_id + next_usn（断点续传的锚）
+    pub fn set_cursor(&self, journal_id: u64, next_usn: u64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE volumes SET journal_id=?1, next_usn=?2 WHERE id=?3",
+            params![journal_id as i64, next_usn as i64, self.volume_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn cursor(&self) -> rusqlite::Result<(u64, u64)> {
+        self.conn.query_row(
+            "SELECT journal_id, next_usn FROM volumes WHERE id=?1",
+            params![self.volume_id],
+            |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+        )
+    }
+}
