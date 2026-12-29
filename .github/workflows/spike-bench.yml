@@ -1,6 +1,10 @@
 name: spike-bench
+
 on:
   workflow_dispatch:
+  push:
+    branches: [master]
+    paths: ['.github/workflows/spike-bench.yml']
 
 jobs:
   bench:
@@ -14,31 +18,48 @@ jobs:
         run: cargo build --release
         working-directory: core
 
+      - name: Environment baseline (提权? NTFS? journal? fsutil 对照)
+        shell: pwsh
+        run: |
+          "=== whoami (提权状态: 12288=High/elevated) ===" | Out-File env-baseline.txt -Encoding utf8
+          whoami /groups | Select-String "S-1-5-32-544|S-1-16-" | Out-File env-baseline.txt -Append -Encoding utf8
+          "=== fsutil fsinfo drives ===" | Out-File env-baseline.txt -Append -Encoding utf8
+          fsutil fsinfo drives 2>&1 | Out-File env-baseline.txt -Append -Encoding utf8
+          "=== fsutil usn queryjournal C: (微软工具对照) ===" | Out-File env-baseline.txt -Append -Encoding utf8
+          fsutil usn queryjournal C: 2>&1 | Out-File env-baseline.txt -Append -Encoding utf8
+
       - name: Selftest (逻辑校验)
         run: target\release\spike-usn.exe --selftest
         working-directory: core
 
-      - name: Probe (洁净房 USN 可用性——QUERY 应 OK / ENUM 非管理员应 err=5)
+      - name: Probe (QUERY 应 OK / ENUM 非管理员应 err=5)
         run: target\release\spike-usn.exe --probe
         working-directory: core
+        continue-on-error: true
 
       - name: T2 全量枚举 C:\ + 检索基准
-        run: |
-          target\release\spike-usn.exe C:\ | Tee-Object -FilePath bench-output.txt
-        working-directory: core
-
-      - name: spike --bench 合成 10M（洁净房基线对照）
-        run: target\release\spike-usn.exe --bench 10 | Tee-Object -FilePath bench-synth.txt
-        working-directory: core
-
-      - name: T4 monitor-demo——USN 读写通路端到端（管理员上下文）
         shell: pwsh
         run: |
-          # windows-latest runner 以管理员运行且 UAC 未启用——monitor-demo 的零特权句柄即可用
-          # 60s 窗口：先起监听，随后创建/改名/删除文件，验证 read_changes 捕获
+          $env:RUST_BACKTRACE = "1"
+          & target\release\spike-usn.exe C:\ 2>&1 | Tee-Object -FilePath bench-output.txt
+          "EXIT=$LASTEXITCODE" | Out-File bench-output.txt -Append -Encoding utf8
+        working-directory: core
+        continue-on-error: true
+
+      - name: spike --bench 合成 10M (洁净房基线对照)
+        shell: pwsh
+        run: |
+          & target\release\spike-usn.exe --bench 10 2>&1 | Tee-Object -FilePath bench-synth.txt
+          "EXIT=$LASTEXITCODE" | Out-File bench-synth.txt -Append -Encoding utf8
+        working-directory: core
+        continue-on-error: true
+
+      - name: T4 monitor-demo——USN 读写通路端到端
+        shell: pwsh
+        run: |
           $job = Start-Job -ScriptBlock {
             Set-Location core
-            & target\release\monitor-demo.exe 40 2>&1 | Out-File monitor-output.txt
+            & target\release\monitor-demo.exe 40 2>&1 | Out-File monitor-output.txt -Encoding utf8
           }
           Start-Sleep -Seconds 8
           $t = "$env:TEMP\usn-e2e"
@@ -48,10 +69,11 @@ jobs:
           "modified" | Add-Content "$t\e2e-renamed.txt"
           Remove-Item "$t\e2e-renamed.txt"
           Wait-Job $job -Timeout 90 | Out-Null
-          Receive-Job $job
-          Get-Content monitor-output.txt
+          Receive-Job $job | Out-Null
+        continue-on-error: true
 
-      - name: Upload logs
+      - name: Upload logs (失败也上传)
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: cleanroom-logs
@@ -59,3 +81,5 @@ jobs:
             core/bench-output.txt
             core/bench-synth.txt
             core/monitor-output.txt
+            env-baseline.txt
+          if-no-files-found: warn
