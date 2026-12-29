@@ -31,6 +31,60 @@ jobs:
           "=== fsutil usn queryjournal C: (微软工具对照) ===" | Out-File env-baseline.txt -Append -Encoding utf8
           fsutil usn queryjournal C: 2>&1 | Out-File env-baseline.txt -Append -Encoding utf8
 
+      - name: Deep probe (C# P/Invoke 缓冲尺寸扫描 + fltmc + spike 探针合集)
+        shell: pwsh
+        run: |
+          $src = @'
+          using System;
+          using System.Runtime.InteropServices;
+          public class UsnProbe {
+            [DllImport("kernel32", SetLastError=true, CharSet=CharSet.Unicode)]
+            static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint disp, uint flags, IntPtr tmpl);
+            [DllImport("kernel32", SetLastError=true)]
+            static extern bool DeviceIoControl(IntPtr h, uint code, byte[] inb, uint insz, byte[] outb, uint outsz, out uint ret, IntPtr ov);
+            [DllImport("kernel32", SetLastError=true)]
+            static extern bool CloseHandle(IntPtr h);
+            public static string Run() {
+              var sb = new System.Text.StringBuilder();
+              uint[] codes = {0x90028u,0x90064u,0x90090u,0x900B0u};
+              string[] names = {"IS_MOUNTED_10","NTFSDATA_25","QUERY_36","ENUM_44"};
+              foreach (var mode in new string[]{"rw","r","zero"}) {
+                uint access = mode=="rw" ? 0xC0000000u : (mode=="r" ? 0x80000000u : 0u);
+                IntPtr h = CreateFileW(@"\\.\C:", access, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+                sb.AppendLine(string.Format("open[{0}] ok={1} err={2}", mode, h != (IntPtr)(-1), Marshal.GetLastWin32Error()));
+                if (h != (IntPtr)(-1)) {
+                  for (int i = 0; i < codes.Length; i++) {
+                    var ob = new byte[1024]; uint ret;
+                    bool ok = DeviceIoControl(h, codes[i], null, 0, ob, (uint)ob.Length, out ret, IntPtr.Zero);
+                    sb.AppendLine(string.Format("  {0} 0x{1:X} ok={2} err={3} ret={4}", names[i], codes[i], ok, Marshal.GetLastWin32Error(), ret));
+                  }
+                  sb.AppendLine("  -- QUERY 缓冲尺寸扫描 --");
+                  foreach (uint sz in new uint[]{16,24,48,56,64,128,1024}) {
+                    var ob = new byte[sz]; uint ret;
+                    bool ok = DeviceIoControl(h, 0x90090u, null, 0, ob, sz, out ret, IntPtr.Zero);
+                    sb.AppendLine(string.Format("  QUERY outBuf={0} ok={1} err={2} ret={3}", sz, ok, Marshal.GetLastWin32Error(), ret));
+                  }
+                  CloseHandle(h);
+                }
+              }
+              return sb.ToString();
+            }
+          }
+          '@
+          Add-Type -TypeDefinition $src
+          [UsnProbe]::Run() | Out-File deep-probe.txt -Encoding utf8
+          "=== fltmc filters ===" | Out-File deep-probe.txt -Append -Encoding utf8
+          fltmc filters 2>&1 | Out-File deep-probe.txt -Append -Encoding utf8
+          "=== fltmc instances ===" | Out-File deep-probe.txt -Append -Encoding utf8
+          fltmc instances 2>&1 | Out-File deep-probe.txt -Append -Encoding utf8
+          "=== spike --nt (NTSTATUS) ===" | Out-File deep-probe.txt -Append -Encoding utf8
+          & core\target\release\spike-usn.exe --nt 2>&1 | Out-File deep-probe.txt -Append -Encoding utf8
+          "=== spike --route ===" | Out-File deep-probe.txt -Append -Encoding utf8
+          & core\target\release\spike-usn.exe --route 2>&1 | Out-File deep-probe.txt -Append -Encoding utf8
+          "=== spike --zero ===" | Out-File deep-probe.txt -Append -Encoding utf8
+          & core\target\release\spike-usn.exe --zero 2>&1 | Out-File deep-probe.txt -Append -Encoding utf8
+        continue-on-error: true
+
       - name: Selftest (逻辑校验)
         run: target\release\spike-usn.exe --selftest
         working-directory: core
@@ -99,7 +153,7 @@ jobs:
           git rm -rf --quiet . 2>$null
           $stamp = Get-Date -Format "yyyy-MM-dd_HH-mm-ss"
           New-Item -ItemType Directory -Force -Path $stamp | Out-Null
-          foreach ($f in @("core\bench-output.txt","core\bench-synth.txt","core\monitor-output.txt","env-baseline.txt")) {
+          foreach ($f in @("core\bench-output.txt","core\bench-synth.txt","core\monitor-output.txt","env-baseline.txt","deep-probe.txt")) {
             if (Test-Path $f) { Copy-Item $f "$stamp\" }
           }
           Set-Content -Path "RUN-INFO.txt" -Value "run_id=$env:GITHUB_RUN_ID sha=$env:GITHUB_SHA time=$stamp"
