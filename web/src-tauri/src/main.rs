@@ -56,12 +56,17 @@ impl MemoryIndex {
             let s = char::from_u32(c as u32).unwrap_or('\u{FFFD}');
             self.names.extend_from_slice(s.encode_utf8(&mut buf).as_bytes());
         }
+        // starts[i] = 第 i 个名字的起始偏移（ends 与下一项起始重合，末尾哨兵由 finalize 补）
+        let start_idx = self.entries.len();
+        if self.starts.len() == start_idx + 1 {
+            self.starts[start_idx] = off; // 覆盖上一轮的哨兵
+        }
         self.starts.push(self.names.len() as u32);
         let idx = self.entries.len() as u32;
         self.entries.push(Entry {
             frn,
             parent,
-            name_off: off,
+            name_off: start_idx as u32, // name_off = starts 数组下标（不是字节偏移！）
             name_len: (self.names.len() as u32 - off) as u16,
             is_dir,
         });
@@ -69,6 +74,8 @@ impl MemoryIndex {
     }
 
     fn finalize(&mut self) {
+        // 不变式由 add() 维护：starts.len() == entries.len() + 1（末项即名字区总长哨兵）
+        debug_assert_eq!(self.starts.len(), self.entries.len() + 1);
         self.frn_idx.sort_unstable_by_key(|e| e.0);
     }
 
@@ -243,6 +250,27 @@ fn index_status(state: State<'_, AppState>, listening: State<'_, Listening>) -> 
 
 struct Listening(pub Arc<std::sync::atomic::AtomicBool>);
 
+// ---------- 日志工具（本地文件，验收与排障用） ----------
+
+fn chrono_like_now() -> String {
+    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let secs = d.as_secs();
+    // UTC+8 简化处理（本地验收用）
+    let (h, m, s) = ((secs / 3600 + 8) % 24, (secs / 60) % 60, secs % 60);
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+pub fn app_log(msg: &str) {
+    let log_path = format!(
+        "{}\\filemanager\\app.log",
+        std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())
+    );
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+        let _ = writeln!(f, "[{}] {}", chrono_like_now(), msg);
+    }
+}
+
 // ---------- 全量建库（T5.1）：ENUM 优先/降级遍历，后台线程 + 进度事件 ----------
 
 #[tauri::command]
@@ -255,22 +283,29 @@ fn rebuild_index(app: AppHandle, state: State<'_, AppState>) -> Result<String, S
     }
     let apph = app.clone();
     std::thread::spawn(move || {
-        let _ = apph.emit("fs://rebuild-busy", true);
+        let emit_ok = |ev: &str, v: serde_json::Value| {
+            // 事件推送失败静默（应用关闭时 emit 会报错，不能让它 panic 在后台线程）
+            let _ = apph.emit(ev, v);
+        };
+        emit_ok("fs://rebuild-busy", serde_json::json!(true));
+        app_log("rebuild: started");
         let t0 = Instant::now();
-        // 临时 DB（建完原子替换语义：直接用新文件名，完成后 swap）
         let tmp_db = format!("{db_path}.building");
         let _ = std::fs::remove_file(&tmp_db);
         let store = match Store::open(&tmp_db, &volume) {
             Ok(s) => s,
             Err(e) => {
                 REBUILDING.store(false, std::sync::atomic::Ordering::SeqCst);
-                let _ = apph.emit("fs://rebuild-error", format!("临时 DB 打开失败：{e}"));
+                app_log(&format!("rebuild: tmp db open failed err={e}"));
+                emit_ok("fs://rebuild-error", serde_json::json!(format!("临时 DB 打开失败：{e}")));
                 return;
             }
         };
+        app_log("rebuild: tmp db opened");
+        // 线程内私有索引（不在建库过程中触碰主状态锁——16:10 BEX64 崩溃根因：
+        // 建库线程与监听线程/前端 invoke 竞争 RwLock/Mutex，panicked 后 fail-fast）
         let mut new_idx = MemoryIndex::new();
         let mut rows_buf: Vec<store::Row> = Vec::with_capacity(50_000);
-        let mut route = String::new();
         let volume_root = volume.clone();
         let r = monitor::build_inventory(
             &volume_root,
@@ -282,7 +317,7 @@ fn rebuild_index(app: AppHandle, state: State<'_, AppState>) -> Result<String, S
                     parent_frn: row.parent_frn,
                     name: row.name,
                     is_dir: row.is_dir,
-                    size: 0, // 遍历路线 size 可得，MFT 路线恒 0——统一 M1 先 0（M2 增量补）
+                    size: 0,
                     mtime: 0,
                 });
                 if rows_buf.len() >= 50_000 {
@@ -291,34 +326,81 @@ fn rebuild_index(app: AppHandle, state: State<'_, AppState>) -> Result<String, S
                 }
             },
             &mut |n, msg| {
-                let _ = apph.emit("fs://rebuild-progress", serde_json::json!({ "count": n, "message": msg }));
+                emit_ok("fs://rebuild-progress", serde_json::json!({ "count": n, "message": msg }));
             },
         );
         match r {
-            Ok((rt, n)) => {
-                route = rt;
+            Ok((_rt, n)) => {
+                app_log(&format!("rebuild: inventory done n={n} route={_rt}"));
                 if !rows_buf.is_empty() {
                     let _ = store.bulk_insert(&rows_buf, 10_000);
                 }
+                app_log("rebuild: final bulk_insert done, finalizing index");
                 new_idx.finalize();
-                // 原子替换：swap 内存索引 + DB 文件
+                app_log("rebuild: finalize done, swapping state");
+                // 正确顺序：tmp 连接自己持有 building 文件——必须先关闭它才能 rename。
+                // ① state 槽放一个「无库」占位（检索短暂走内存索引），②drop 新旧两个连接，
+                // ③rename 原子换名，④重开改名后的主库装回 state
+                let mut new_store_path;
                 {
                     let app_state = apph.state::<AppState>();
                     *app_state.idx.write().unwrap() = new_idx;
-                    *app_state.store.lock().unwrap() = Some(store);
+                    let mut slot = app_state.store.lock().unwrap();
+                    let _old = slot.take(); // 立即 drop 旧主库连接
+                    new_store_path = tmp_db.clone();
+                    // store（新连接）不装回——先让 rename 跑完，见下方重开逻辑
                 }
-                let _ = std::fs::remove_file(&db_path);
-                for suffix in ["", "-wal", "-shm"] {
-                    let _ = std::fs::rename(format!("{tmp_db}{suffix}"), format!("{db_path}{suffix}"));
+                drop(store); // 释放 building 文件句柄（rename 的前提）
+                app_log("rebuild: old+tmp conns dropped, renaming db files");
+                // 让位式换库：任何环节失败都不丢数据（rename 对被占用文件合法，句柄跟随；
+                // 此前「先删后改名」在 rename 失败时把主库删成了中间态）
+                let mut replaced = false;
+                let old_path = format!("{db_path}.old");
+                let _ = std::fs::remove_file(&old_path);
+                if std::fs::rename(&db_path, &old_path).is_ok() {
+                    if std::fs::rename(&tmp_db, &db_path).is_ok() {
+                        replaced = true;
+                        let _ = std::fs::remove_file(&old_path);
+                        for suffix in ["-wal", "-shm"] {
+                            let _ = std::fs::remove_file(format!("{old_path}{suffix}"));
+                            let _ = std::fs::remove_file(format!("{tmp_db}{suffix}"));
+                        }
+                    } else {
+                        // 主库已让位但新库没就位：把主库换回来，主库数据不丢
+                        let _ = std::fs::rename(&old_path, &db_path);
+                    }
                 }
+                if replaced {
+                    // 清理陈旧 done 标记（本次已成功上位；残留会让下次冷启动误 rescue 空壳库）
+                    let _ = std::fs::remove_file(&format!("{tmp_db}.done"));
+                    for suffix in ["-wal", "-shm"] {
+                        let _ = std::fs::remove_file(format!("{old_path}{suffix}"));
+                        let _ = std::fs::remove_file(format!("{tmp_db}{suffix}"));
+                    }
+                    new_store_path = db_path.clone();
+                } else {
+                    // 让位失败（旧主库仍被本进程外句柄占用等）：building 完整，写 done 标记由下次启动接管
+                    std::fs::write(&format!("{tmp_db}.done"), b"done").ok();
+                    app_log("rebuild: WARNING rename failed, done-marker written (cold-start rescue will pick it up)");
+                    new_store_path = tmp_db.clone(); // 本次进程内继续用 building 库
+                }
+                // 重开数据库装回 state（无论 rename 成败，路径上都存在）
+                match Store::open(&new_store_path, &volume) {
+                    Ok(st) => {
+                        apph.state::<AppState>().store.lock().unwrap().replace(st);
+                    }
+                    Err(e) => app_log(&format!("rebuild: reopen db failed err={e}")),
+                }
+                app_log(&format!("rebuild: db replaced={replaced}, total {:.1}s", t0.elapsed().as_secs_f64()));
                 let secs = t0.elapsed().as_secs_f64();
-                let _ = apph.emit(
+                emit_ok(
                     "fs://rebuild-done",
-                    serde_json::json!({ "count": n, "seconds": secs, "route": route }),
+                    serde_json::json!({ "count": n, "seconds": secs, "route": "walk" }),
                 );
+                app_log("rebuild: done event emitted");
             }
             Err(e) => {
-                let _ = apph.emit("fs://rebuild-error", format!("建库失败：{e}"));
+                emit_ok("fs://rebuild-error", serde_json::json!(format!("建库失败：{e}")));
             }
         }
         REBUILDING.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -357,35 +439,38 @@ fn spawn_monitor(app: AppHandle, volume: String) -> std::thread::JoinHandle<()> 
                 Ok((changes, next_usn)) => {
                     js.next_usn = next_usn;
                     if !changes.is_empty() {
-                        // 同步内存索引（重命名=新名 upsert / 删除=移除）
-                        {
-                            let app_state = app.state::<AppState>();
-                            let mut idx = app_state.idx.write().unwrap();
-                            let mi = &mut *idx;
-                            let mut rebuilt = std::mem::take(mi);
-                            for c in &changes {
-                                match c {
-                                    Change::Created { frn, parent, name, is_dir }
-                                    | Change::Renamed { frn, parent, new: name, is_dir, .. } => {
-                                        let wide: Vec<u16> = name.encode_utf16().collect();
-                                        rebuilt.add(*frn, *parent, &wide, *is_dir);
-                                    }
-                                    Change::Deleted { frn, .. } => {
-                                        if let Some(pos) = rebuilt.frn_idx.iter().position(|(f, _)| f == frn) {
-                                            let (_, idx0) = rebuilt.frn_idx[pos];
-                                            rebuilt.entries[idx0 as usize].frn = u64::MAX; // 墓碑
-                                            rebuilt.frn_idx.remove(pos);
+                        // 建库期间跳过内存索引更新（避免与建库线程的完成交换锁竞争；
+                        // 建库完成时索引已含当时快照，期间的变更由下一轮全量或增量补偿）
+                        if !REBUILDING.load(Ordering::SeqCst) {
+                            {
+                                let app_state = app.state::<AppState>();
+                                let mut idx = app_state.idx.write().unwrap();
+                                let mi = &mut *idx;
+                                let mut rebuilt = std::mem::take(mi);
+                                for c in &changes {
+                                    match c {
+                                        Change::Created { frn, parent, name, is_dir }
+                                        | Change::Renamed { frn, parent, new: name, is_dir, .. } => {
+                                            let wide: Vec<u16> = name.encode_utf16().collect();
+                                            rebuilt.add(*frn, *parent, &wide, *is_dir);
                                         }
+                                        Change::Deleted { frn, .. } => {
+                                            if let Some(pos) = rebuilt.frn_idx.iter().position(|(f, _)| f == frn) {
+                                                let (_, idx0) = rebuilt.frn_idx[pos];
+                                                rebuilt.entries[idx0 as usize].frn = u64::MAX; // 墓碑
+                                                rebuilt.frn_idx.remove(pos);
+                                            }
+                                        }
+                                        _ => {}
                                     }
-                                    _ => {}
                                 }
+                                rebuilt.finalize();
+                                *mi = rebuilt;
                             }
-                            rebuilt.finalize();
-                            *mi = rebuilt;
-                        }
-                        // 持久化游标 + 变更行
-                        if let Some(st) = app.state::<AppState>().store.lock().unwrap().as_ref() {
-                            let _ = st.set_cursor(js.journal_id, js.next_usn);
+                            // 持久化游标（建库期间不写主 DB 游标，避免锁竞争）
+                            if let Some(st) = app.state::<AppState>().store.lock().unwrap().as_ref() {
+                                let _ = st.set_cursor(js.journal_id, js.next_usn);
+                            }
                         }
                         // 序列化为前端友好的 JSON（monitor::Change 不带 Serialize，映射到本地类型）
                         let payload: Vec<serde_json::Value> = changes
@@ -437,6 +522,20 @@ fn load_from_store(state: &State<AppState>) -> Result<usize, String> {
 }
 
 fn main() {
+    // 诊断：panic 全落盘（detached 线程 panic 默认无痕——上一轮建库冻结的无声真凶）
+    let log_path = format!(
+        "{}\\filemanager\\app.log",
+        std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())
+    );
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+            let _ = writeln!(f, "[{}] PANIC: {}", chrono_like_now(), info);
+        }
+        eprintln!("PANIC: {info}");
+    }));
+    app_log(&format!("=== app start pid={} ===", std::process::id()));
+
     let volume = std::env::var("FM_VOLUME").unwrap_or_else(|_| "D:".into());
     let db_path = std::env::var("FM_DB")
         .unwrap_or_else(|_| format!("{}\\filemanager\\index.db", std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())));
@@ -460,9 +559,72 @@ fn main() {
             rebuild_index
         ])
         .setup(move |app| {
+            // 单实例守卫：防止双实例并发（DB 文件锁竞争 / 建库互相覆盖）。
+            // share_mode=0 = 不与任何进程共享（真独占）；第二个实例 open 会直接失败。
+            // 此前误用 LOCK_*（LockFileEx 的标志）当 share_mode → 守卫形同虚设，
+            // 两实例并存互握 DB 文件 → rename err=32、主库被删成中间态（2026-12-29 app.log 证据）
+            {
+                use std::fs::OpenOptions;
+                use std::os::windows::fs::OpenOptionsExt;
+                let lock_path = format!("{db_path}.lock");
+                match OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .share_mode(0)
+                    .open(&lock_path)
+                {
+                    Ok(f) => {
+                        std::mem::forget(f); // 持锁直到进程退出（句柄由 OS 释放）
+                    }
+                    Err(_) => {
+                        app_log("single-instance: another instance holds the lock, exiting");
+                        eprintln!("另一个文件管理系统实例已在运行");
+                        std::process::exit(0);
+                    }
+                }
+            }
             // 打开/初始化 DB
             if let Some(dir) = std::path::Path::new(&db_path).parent() {
                 let _ = std::fs::create_dir_all(dir);
+            }
+            // 冷启动拾取：上次 rename 失败遗留的 building 库。
+            // 安全门槛：只接管「建库已完成」的库（done 标记由建库线程在 rename 失败兜底时写入），
+            // 中途被杀的半成品（无标记）不接管——避免 rescue 到不完整数据
+            let building_db = format!("{db_path}.building");
+            let building_done = format!("{building_db}.done");
+            // 体积护栏：building 必须显著大于主库才接管——防御「陈旧 done 标记 + 空壳 building」
+            // 误吞好主库（2026-12-29 17:22 实测：done 残留 + 4KB building 让 rescue 用空库换掉了 182MB 主库）
+            let sz = |p: &String| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            if std::path::Path::new(&building_done).exists()
+                && sz(&building_db) > sz(&db_path) + 1024 * 1024
+            {
+                app_log("cold-start: rescuing completed .building db (renaming over main)");
+                // 让位式：主库存在则让位到 .old；主库不存在（首次运行/被删中间态）直接上位。
+                // rename 对被占用文件合法（句柄跟随），失败即回滚让位
+                let old_path = format!("{db_path}.old");
+                let _ = std::fs::remove_file(&old_path);
+                let main_gone = !std::path::Path::new(&db_path).exists()
+                    || std::fs::rename(&db_path, &old_path).is_ok();
+                if main_gone && std::fs::rename(&building_db, &db_path).is_ok() {
+                    let _ = std::fs::remove_file(&old_path);
+                    let _ = std::fs::remove_file(&building_done);
+                    for suffix in ["-wal", "-shm"] {
+                        let _ = std::fs::rename(format!("{building_db}{suffix}"), format!("{db_path}{suffix}"));
+                    }
+                    app_log("cold-start: rescue done");
+                } else if !main_gone {
+                    let _ = std::fs::rename(&old_path, &db_path);
+                    app_log("cold-start: rescue rename failed, using main db");
+                }
+            } else if std::path::Path::new(&building_done).exists() {
+                app_log("cold-start: done-marker present but building not larger than main, discarding stale marker");
+                let _ = std::fs::remove_file(&building_done);
+            } else if std::path::Path::new(&building_db).exists() {
+                app_log("cold-start: leftover .building has no done-marker, discarding (incomplete build)");
+                let _ = std::fs::remove_file(&building_db);
+                for suffix in ["-wal", "-shm"] {
+                    let _ = std::fs::remove_file(format!("{building_db}{suffix}"));
+                }
             }
             match Store::open(&db_path, &volume) {
                 Ok(st) => {

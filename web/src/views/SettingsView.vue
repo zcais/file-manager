@@ -7,10 +7,10 @@
       <div class="space-y-4">
         <div class="flex items-center gap-3">
           <span class="w-44 text-sm">全量建库（枚举 MFT / 降级遍历）</span>
-          <el-button type="primary" size="small" :loading="building" @click="rebuild">开始建库</el-button>
-          <span v-if="progress" class="text-xs text-[color:var(--moss-600)] num-tab">{{ progress }}</span>
+          <el-button type="primary" size="small" :loading="buildState.busy" @click="rebuild">开始建库</el-button>
+          <span v-if="buildState.progress" class="text-xs text-[color:var(--moss-600)] num-tab">{{ buildState.progress }}</span>
         </div>
-        <div v-if="doneMsg" class="text-xs text-[color:var(--ink-3)] num-tab">{{ doneMsg }}</div>
+        <div v-if="buildState.done" class="text-xs text-[color:var(--ink-3)] num-tab">{{ buildState.done }}</div>
         <div class="flex items-center gap-3">
           <span class="w-44 text-sm">监控卷</span>
           <el-checkbox-group v-model="vols">
@@ -107,37 +107,18 @@ function addRule() {
   }
 }
 
-/* ---------- 全量建库（T5.1）：进度事件实时显示 ---------- */
-const building = ref(false)
-const progress = ref('')
-const doneMsg = ref('')
-const offs: (() => void)[] = []
-onMounted(async () => {
-  offs.push(await events.onRebuildProgress((p) => (progress.value = `${p.message}`)))
-  offs.push(await events.onRebuildBusy((b) => (building.value = b)))
-  offs.push(
-    await events.onRebuildDone((d) => {
-      building.value = false
-      progress.value = ''
-      doneMsg.value = `建库完成：${d.count.toLocaleString()} 项 · ${d.seconds.toFixed(1)}s · 路线 ${d.route === 'mft' ? 'MFT 枚举' : '目录遍历'}`
-      ElMessage.success('索引已就绪')
-    })
-  )
-  offs.push(
-    await events.onRebuildError((msg) => {
-      building.value = false
-      progress.value = ''
-      ElMessage.error(msg)
-    })
-  )
-})
-onUnmounted(() => offs.forEach((f) => f()))
+/* ---------- 全量建库（T5.1）：状态由 App.vue 全局订阅（切页不丢），此处只注入展示 ---------- */
+import { inject, type Ref } from 'vue'
+const buildState = inject<Ref<{ busy: boolean; progress: string; done: string }>>(
+  'buildState',
+  ref({ busy: false, progress: '', done: '' }),
+)
 
 async function rebuild() {
   try {
     await api.rebuild()
-    building.value = true
-    progress.value = '启动中…'
+    buildState.value.busy = true
+    buildState.value.progress = '启动中…'
   } catch (e) {
     ElMessage.warning(String(e))
   }

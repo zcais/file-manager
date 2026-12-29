@@ -150,6 +150,46 @@ function switchTab(k: string) {
   switching.value = true
   activeTab.value = k // leave 动画 180ms → onPageLeft 解锁
 }
+
+// ---------- 建库状态：App 级订阅（切页不丢事件），provide 给设置页展示 ----------
+import { provide } from 'vue'
+import { ElMessage as _ElMessage } from 'element-plus'
+import { events as _events } from './api'
+const buildState = ref<{ busy: boolean; progress: string; done: string }>({
+  busy: false,
+  progress: '',
+  done: '',
+})
+provide('buildState', buildState)
+const _unsubs: (() => void)[] = []
+onMounted(async () => {
+  // 建库开始时补拉一次状态（应用可能在建库中途启动）
+  _unsubs.push(
+    await _events.onRebuildBusy((b) => {
+      buildState.value.busy = b
+      if (b) buildState.value.done = ''
+    }),
+  )
+  _unsubs.push(
+    await _events.onRebuildProgress((p) => (buildState.value.progress = `${p.message}`)),
+  )
+  _unsubs.push(
+    await _events.onRebuildDone((d) => {
+      buildState.value.busy = false
+      buildState.value.progress = ''
+      buildState.value.done = `建库完成：${d.count.toLocaleString()} 项 · ${d.seconds.toFixed(1)}s · 路线 ${d.route === 'mft' ? 'MFT 枚举' : '目录遍历'}`
+      _ElMessage.success(`索引已就绪（${d.count.toLocaleString()} 项）`)
+    }),
+  )
+  _unsubs.push(
+    await _events.onRebuildError((msg) => {
+      buildState.value.busy = false
+      buildState.value.progress = ''
+      _ElMessage.error(String(msg))
+    }),
+  )
+})
+onBeforeUnmount(() => _unsubs.forEach((f) => f()))
 function onPageLeft() {
   switching.value = false
 }
