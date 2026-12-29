@@ -394,6 +394,65 @@ fn main() {
         return;
     }
 
+    // --volg：卷 GUID 路径打开对照（fsutil 可能走 \\?\Volume{guid}\ 而非盘符路径）
+    if args.len() >= 2 && args[1] == "--volg" {
+        println!("== --volg: 卷 GUID 路径 + QUERY ==");
+        unsafe {
+            // 先用 25 号拿 Volume GUID（GET_NTFS_VOLUME_DATA 不给 GUID，改用 GetVolumeNameForVolumeMountPointW）
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetVolumeNameForVolumeMountPointW(
+                    mount: *const u16, buf: *mut u16, len: DWORD,
+                ) -> i32;
+            }
+            for root in ["C:\\", "D:\\"] {
+                let r = to_wide(root);
+                let mut guid = [0u16; 128];
+                let ok = GetVolumeNameForVolumeMountPointW(r.as_ptr(), guid.as_mut_ptr(), 128);
+                if ok == 0 {
+                    println!("{root} get-guid err={}", GetLastError());
+                    continue;
+                }
+                let end = guid.iter().position(|&c| c == 0).unwrap_or(128);
+                let guid_str: String = String::from_utf16_lossy(&guid[..end]);
+                println!("{root} guid={guid_str}");
+                // GUID 路径尾反斜杠已含，直接开
+                let hw = to_wide(&guid_str);
+                let h = CreateFileW(
+                    hw.as_ptr(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    std::ptr::null_mut(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                );
+                if h == INVALID_HANDLE_VALUE {
+                    println!("{root} open-guid err={}", GetLastError());
+                    continue;
+                }
+                let mut returned: DWORD = 0;
+                let mut qout = [0u8; 64];
+                let okq = DeviceIoControl(
+                    h,
+                    FSCTL_QUERY_USN_JOURNAL,
+                    std::ptr::null_mut(),
+                    0,
+                    qout.as_mut_ptr() as *mut core::ffi::c_void,
+                    64,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                );
+                println!(
+                    "{root} QUERY-guid => {}",
+                    if okq != 0 { format!("OK journalId=0x{:x}", u64::from_le_bytes(qout[..8].try_into().unwrap())) } else { format!("err={}", GetLastError()) }
+                );
+                CloseHandle(h);
+            }
+        }
+        return;
+    }
+
     // --open：路径形态对照实验（定位 CreateFileW 句柄问题）
     if args.len() >= 2 && args[1] == "--open" {
         for form in ["\\\\.\\C:", "\\\\.\\C:\\", "\\\\.\\C"] {

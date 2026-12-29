@@ -73,6 +73,12 @@ jobs:
           '@
           Add-Type -TypeDefinition $src
           [UsnProbe]::Run() | Out-File deep-probe.txt -Encoding utf8
+          "=== fsutil usn readjournal C: (read 对照) ===" | Out-File deep-probe.txt -Append -Encoding utf8
+          fsutil usn readjournal C: 2>&1 | Select-Object -First 15 | Out-File deep-probe.txt -Append -Encoding utf8
+          "=== fsutil usn enumjournal C: (enum 对照) ===" | Out-File deep-probe.txt -Append -Encoding utf8
+          fsutil usn enumjournal 2>&1 | Select-Object -First 8 | Out-File deep-probe.txt -Append -Encoding utf8
+          "=== fsutil usn createjournal 试 C: (对照 CREATE 38) ===" | Out-File deep-probe.txt -Append -Encoding utf8
+          fsutil usn createjournal m=134217728 a=16777216 C: 2>&1 | Out-File deep-probe.txt -Append -Encoding utf8
           "=== fltmc filters ===" | Out-File deep-probe.txt -Append -Encoding utf8
           fltmc filters 2>&1 | Out-File deep-probe.txt -Append -Encoding utf8
           "=== fltmc instances ===" | Out-File deep-probe.txt -Append -Encoding utf8
@@ -83,6 +89,8 @@ jobs:
           & core\target\release\spike-usn.exe --route 2>&1 | Out-File deep-probe.txt -Append -Encoding utf8
           "=== spike --zero ===" | Out-File deep-probe.txt -Append -Encoding utf8
           & core\target\release\spike-usn.exe --zero 2>&1 | Out-File deep-probe.txt -Append -Encoding utf8
+          "=== spike --volg (卷 GUID 路径) ===" | Out-File deep-probe.txt -Append -Encoding utf8
+          & core\target\release\spike-usn.exe --volg 2>&1 | Out-File deep-probe.txt -Append -Encoding utf8
         continue-on-error: true
 
       - name: Selftest (逻辑校验)
