@@ -1,12 +1,18 @@
 <template>
   <div class="h-full flex min-h-0">
-    <!-- 目录树：数据从索引直出（不走文件系统 API，架构约束）；长名省略号截断+悬停全名（批注#5） -->
+    <!-- 目录树：盘符 + 索引直出懒加载 -->
     <div class="w-64 shrink-0 border-r border-gray-200 bg-white overflow-auto p-2">
-      <el-tree :data="tree" :props="{ label: 'label', children: 'children' }" default-expand-all @node-click="onNode" />
+      <el-tree
+        :data="tree"
+        :props="{ label: 'label', children: 'children', isLeaf: 'leaf' }"
+        lazy
+        :load="loadTreeNode"
+        @node-click="onTreeNode"
+      />
     </div>
 
     <div class="flex-1 flex flex-col min-w-0 p-4 gap-3">
-      <!-- 面包屑动态层级可点回跳 + 复制/粘贴路径（批注#2） -->
+      <!-- 面包屑动态层级可点回跳 + 复制/粘贴路径 -->
       <div class="flex items-center gap-2 min-w-0">
         <el-breadcrumb separator="/" class="min-w-0">
           <el-breadcrumb-item v-for="(seg, i) in crumbSegments" :key="i">
@@ -28,17 +34,16 @@
       </div>
 
       <div class="flex items-center gap-2">
-        <span class="text-xs text-gray-500">{{ itemCount }} · 按索引直出，浏览响应目标 &lt;100ms · 表头点击排序</span>
+        <span class="text-xs text-gray-500">{{ itemCount }} · 按索引直出 · 表头点击排序</span>
         <el-checkbox v-model="showHidden" size="small" class="ml-auto">显示隐藏文件</el-checkbox>
       </div>
 
-      <!-- 表头真实排序（批注#3，EP 内部排序直接接管）；行右键唤出菜单（批注#4） -->
-      <el-table :data="rows" size="small" class="flex-1" @row-click="onRow" @row-contextmenu="onRowCtx" @contextmenu.prevent>
+      <el-table v-loading="loading" :data="filteredRows" size="small" class="flex-1" @row-click="onRow" @row-contextmenu="onRowCtx" @contextmenu.prevent>
         <el-table-column label="名称" min-width="300" sortable :sort-method="byName">
           <template #default="{ row }">
             <div class="flex items-center gap-2 min-w-0">
-              <el-icon :size="16" :color="row.kind === 'folder' ? '#e6a23c' : '#2b7cd9'" class="shrink-0">
-                <FolderOpened v-if="row.kind === 'folder'" />
+              <el-icon :size="16" :color="row.isDir ? '#e6a23c' : '#2b7cd9'" class="shrink-0">
+                <FolderOpened v-if="row.isDir" />
                 <Document v-else />
               </el-icon>
               <span class="truncate" :title="row.label">{{ row.label }}</span>
@@ -46,13 +51,23 @@
           </template>
         </el-table-column>
         <el-table-column label="大小" width="110" sortable :sort-method="bySize">
-          <template #default="{ row }">{{ row.size ?? '—' }}</template>
+          <template #default="{ row }">
+            <span v-if="row.isDir" class="text-gray-400">—</span>
+            <span v-else class="num-tab">{{ fmtSize(row.size) }}</span>
+          </template>
         </el-table-column>
         <el-table-column label="包含项" width="90" sortable :sort-method="byItems">
-          <template #default="{ row }">{{ row.items ?? '—' }}</template>
+          <template #default="{ row }">
+            <span v-if="row.items != null" class="num-tab">{{ row.items }}</span>
+            <span v-else class="text-gray-400">—</span>
+          </template>
         </el-table-column>
-        <el-table-column prop="time" label="修改时间" width="150" sortable :sort-method="byTime" />
-        <template #empty>该目录为 mock 占位（完整数据见 D:\工作\产品）</template>
+        <el-table-column label="修改时间" width="160" sortable :sort-method="byTime">
+          <template #default="{ row }">
+            <span class="num-tab">{{ fmtTime(row.mtime) }}</span>
+          </template>
+        </el-table-column>
+        <template #empty>此目录为空（或尚未建库）</template>
       </el-table>
     </div>
 
@@ -94,26 +109,44 @@ type BrowseNode = {
   isDir: boolean
   size: number
   mtime: number
+  items?: number | null // 目录直接子项数（当前列表内存计数）
 }
 
-/* ---------- 真实数据：当前目录 FRN + list_children（索引直出） ---------- */
+/* ---------- 卷与目录导航 ---------- */
 const currentFrn = ref(0) // 0 = 卷根
 const volumeRoot = ref('D:')
 const rows = ref<BrowseNode[]>([])
 const loading = ref(false)
 
+function mapRow(r: ChildRow): BrowseNode {
+  return {
+    frn: r.frn,
+    parent: r.parent,
+    label: r.name,
+    isDir: r.is_dir,
+    size: r.size,
+    mtime: r.mtime,
+  }
+}
+
 async function loadChildren() {
   loading.value = true
   try {
     const list = await api.listChildren(currentFrn.value)
-    rows.value = list.map((r: ChildRow) => ({
-      frn: r.frn,
-      parent: r.parent,
-      label: r.name,
-      isDir: r.is_dir,
-      size: r.size,
-      mtime: new Date(r.mtime * 1000).toLocaleString('zh-CN', { hour12: false })
-    }))
+    const mapped = list.map(mapRow)
+    // 目录「包含项」：对当前列表内存计数（目录行的子项在 list_children 里查不到——
+    // 需要按 parent 反查计数，前端对可见目录逐个查代价可控）
+    for (const node of mapped) {
+      if (node.isDir) {
+        try {
+          const children = await api.listChildren(node.frn)
+          node.items = children.length
+        } catch {
+          node.items = null
+        }
+      }
+    }
+    rows.value = mapped
   } catch (e) {
     rows.value = []
     ElMessage.error(String(e))
@@ -122,6 +155,58 @@ async function loadChildren() {
   }
 }
 onMounted(loadChildren)
+
+const filteredRows = computed(() =>
+  showHidden.value ? rows.value : rows.value.filter((r) => !r.label.startsWith('.')),
+)
+
+const itemCount = computed(() => `${filteredRows.value.length} 项`)
+
+/* ---------- 目录树：盘符节点 + 懒加载子目录 ---------- */
+type TreeNode = { label: string; frn: number; path: string; leaf?: boolean; children?: TreeNode[] }
+const tree = ref<TreeNode[]>([
+  { label: 'C:（系统）', frn: -1, path: 'C:\\', leaf: false },
+  { label: 'D:（工作盘）', frn: 0, path: 'D:\\', leaf: false },
+  { label: 'E:（资料盘）', frn: -1, path: 'E:\\', leaf: false },
+])
+
+function loadTreeNode(node: TreeNode, resolve: (children: TreeNode[]) => void) {
+  // 仅当前索引卷（D:）有数据；其余盘符提示未索引
+  if (node.frn === -1) {
+    ElMessage.info(`${node.label} 未建索引（当前仅 D: 卷已索引）`)
+    resolve([])
+    return
+  }
+  api
+    .listChildren(node.frn)
+    .then((list) =>
+      resolve(
+        list
+          .filter((r) => r.is_dir)
+          .map((r) => ({
+            label: r.name,
+            frn: r.frn,
+            path: node.path + r.name + '\\',
+            leaf: false,
+          })),
+      ),
+    )
+    .catch(() => resolve([]))
+}
+
+function onTreeNode(node: TreeNode) {
+  if (node.frn < 0) return
+  currentFrn.value = node.frn
+  if (node.frn === 0) {
+    segments.value = []
+  } else {
+    // 面包屑整链重建代价高，先以「卷根 + 叶」两级呈现；层级随导航自然生长
+    segments.value = [{ frn: node.frn, label: node.label }]
+  }
+  volumeRoot.value = node.path.split('\\')[0]
+  pathInput.value = node.path
+  loadChildren()
+}
 
 /* ---------- 面包屑：FRN 链动态回溯 ---------- */
 const segments = ref<{ frn: number; label: string }[]>([])
@@ -161,15 +246,15 @@ async function openPath() {
   if (!p) return
   try {
     const frn = await api.resolvePath(p)
-    // 导航到目标目录：回溯面包屑链（FRN 链由 path_of 逐级重建代价高，直接整链替换为单级 + 末端 FRN）
     if (frn === 0) {
       currentFrn.value = 0
       segments.value = []
     } else {
       currentFrn.value = frn
-      const leaf = p.trim_end_matches(['\\', '/']).split(/[\\/]/).pop() || ''
+      const leaf = p.trim().replace(/[\\/]+$/, '').split(/[\\/]/).pop() || ''
       segments.value = [{ frn, label: leaf }]
     }
+    volumeRoot.value = p.split(/[\\/]/)[0] || 'D:'
     pathInput.value = currentPath()
     await loadChildren()
     ElMessage.success('已定位：' + currentPath())
@@ -178,13 +263,28 @@ async function openPath() {
   }
 }
 
-/* ---------- 目录内容 + 表头排序 ---------- */
-const itemCount = computed(() => `${rows.value.length} 项`)
-
+/* ---------- 排序与格式化 ---------- */
 const byName = (a: BrowseNode, b: BrowseNode) => a.label.localeCompare(b.label, 'zh')
-const byTime = (a: BrowseNode, b: BrowseNode) => b.mtime - a.mtime
-const byItems = (_a: BrowseNode, _b: BrowseNode) => 0 // M2：目录子项计数下沉 store 后启用
+const byTime = (a: BrowseNode, b: BrowseNode) => a.mtime - b.mtime
+const byItems = (a: BrowseNode, b: BrowseNode) => (a.items ?? -1) - (b.items ?? -1)
 const bySize = (a: BrowseNode, b: BrowseNode) => a.size - b.size
+
+function fmtSize(bytes: number): string {
+  if (!bytes) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let v = bytes
+  let i = 0
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024
+    i++
+  }
+  return `${v >= 100 ? Math.round(v) : v.toFixed(1)} ${units[i]}`
+}
+
+function fmtTime(unixSec: number): string {
+  if (!unixSec) return '—'
+  return new Date(unixSec * 1000).toLocaleString('zh-CN', { hour12: false })
+}
 
 /* ---------- 右键菜单 ---------- */
 function onRowCtx(row: BrowseNode, _col: unknown, e: MouseEvent) {
@@ -211,42 +311,26 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey)
 })
 
-function toFileHit(row: BrowseNode): FileHit {
-  return {
-    frn: '5C6D-8E21',
-    name: row.label,
-    path: currentPath() + '\\' + row.label,
-    ext: (row.label.split('.').pop() || '').toLowerCase(),
-    sizeMB: sizeToMB(row.size) || 4.2,
-    mtime: row.time,
-    links: 1
-  }
-}
-function dispatchSelect(f: FileHit) {
-  document.dispatchEvent(new CustomEvent('prototype-select-file', { detail: f }))
-}
-
 const ctxMenuItems = computed(() => {
   const row = ctx.value?.row
   if (!row) return []
-  const isFile = row.kind === 'file'
   return [
     {
-      label: isFile ? '打开' : '进入',
+      label: row.isDir ? '进入' : '打开',
       danger: false,
       run: () => {
         closeCtx()
-        if (isFile) ElMessage.success(`已调用系统默认程序打开：${row.label}（mock）`)
-        else onNode({ label: row.label })
-      }
+        if (row.isDir) enterDir(row)
+        else ElMessage.info(`打开文件：${row.label}（系统默认程序打开为 M2 功能）`)
+      },
     },
     {
       label: '打开所在目录',
       danger: false,
       run: () => {
         closeCtx()
-        ElMessage.info(`所在目录：${currentPath()}（已在浏览视图内）`)
-      }
+        ElMessage.info(`所在目录：${currentPath()}`)
+      },
     },
     {
       label: '复制路径',
@@ -255,44 +339,40 @@ const ctxMenuItems = computed(() => {
         closeCtx()
         const full = currentPath() + '\\' + row.label
         navigator.clipboard?.writeText(full).then(() => ElMessage.success('已复制：' + full)).catch(() => {})
-      }
-    },
-    {
-      label: '检索定位',
-      danger: false,
-      run: () => {
-        closeCtx()
-        if (isFile) dispatchSelect(toFileHit(row))
-        else ElMessage.info('目录请在左侧树中导航（mock）')
-      }
-    },
-    {
-      label: '删除（移入回收站）',
-      danger: true,
-      run: () => {
-        closeCtx()
-        ElMessage.warning(`已移入回收站：${row.label}（mock：真实实现走回收站 API，可恢复）`)
-      }
+      },
     },
     {
       label: '属性',
       danger: false,
       run: () => {
         closeCtx()
-        if (isFile) dispatchSelect(toFileHit(row))
-        else ElMessage.info(`${row.label}：${row.items ?? '—'} 项（目录属性面板开发中）`)
-      }
-    }
+        const detail = row.isDir
+          ? `${row.label}：${row.items ?? '?'} 个直接子项`
+          : `${row.label}：${fmtSize(row.size)} · ${fmtTime(row.mtime)}`
+        ElMessage.info(detail)
+      },
+    },
+    {
+      label: '删除（移入回收站）',
+      danger: true,
+      run: () => {
+        closeCtx()
+        ElMessage.warning(`删除功能将在 M2 接入回收站 API（当前不执行任何删除）`)
+      },
+    },
   ]
 })
 
-/* ---------- 行点击：打开详情 ---------- */
+/* ---------- 行点击：目录进入 / 文件详情（占位） ---------- */
 function onRow(row: BrowseNode) {
-  if (row.kind === 'file') dispatchSelect(toFileHit(row))
+  if (row.isDir) enterDir(row)
 }
 </script>
 
 <style scoped>
+.num-tab {
+  font-variant-numeric: tabular-nums;
+}
 /* 素笺对齐：右键菜单纸白 + 苔绿 hover（danger 赭红系） */
 .ctx-menu {
   background: var(--panel);
@@ -317,4 +397,3 @@ function onRow(row: BrowseNode) {
   color: var(--moss-600);
 }
 </style>
-

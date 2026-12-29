@@ -500,6 +500,8 @@ pub struct WalkRow {
     pub parent_frn: u64,
     pub name: String,
     pub is_dir: bool,
+    pub size: u64,  // 遍历路线直接可得；MFT 路线无（标准 USN 记录不带 size）
+    pub mtime: u64, // Unix 秒；MFT 路线填 0（后续由增量/懒加载补）
 }
 
 /// 全量建库入口（带自动降级）：
@@ -519,7 +521,7 @@ pub fn build_inventory(
         let mut n = 0usize;
         let r = enum_mft(h, &mut |frn, parent, name, is_dir| {
             let s: String = String::from_utf16_lossy(name);
-            on_row(WalkRow { frn, parent_frn: parent, name: s, is_dir });
+            on_row(WalkRow { frn, parent_frn: parent, name: s, is_dir, size: 0, mtime: 0 });
             n += 1;
             if n % 200_000 == 0 {
                 on_progress(n, format!("MFT 枚举 {n} 项"));
@@ -586,6 +588,9 @@ fn walk_tree(
         loop {
             let attrs = u32::from_le_bytes(wfd[0..4].try_into().unwrap());
             let size = u64::from_le_bytes(wfd[28..36].try_into().unwrap());
+            // mtime@12(u64 FILETIME 100ns 自 1601) → Unix 秒
+            let ft = u64::from_le_bytes(wfd[12..20].try_into().unwrap());
+            let mtime = if ft >= 116_444_736_000_000_000 { (ft - 116_444_736_000_000_000) / 10_000_000 } else { 0 };
             let name_raw: Vec<u16> = {
                 let mut v = Vec::with_capacity(260);
                 for i in 0..260usize {
@@ -607,8 +612,9 @@ fn walk_tree(
                     parent_frn: job.synth_frn,
                     name: name.clone(),
                     is_dir,
+                    size: if is_dir { 0 } else { size },
+                    mtime,
                 });
-                let _ = size; // size 在遍历路线直接可用（顺手给上层）
                 let n = total.fetch_add(1, AO::Relaxed) + 1;
                 if n % 50_000 == 0 {
                     on_progress(n, format!("遍历 {n} 项 · 当前 {}", job.dir_path));

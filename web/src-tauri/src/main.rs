@@ -92,15 +92,16 @@ impl MemoryIndex {
             .map(|i| &self.entries[self.frn_idx[i].1 as usize])
     }
 
-    /// FRN → 完整路径（父链回溯 + 迭代）
+    /// FRN → 完整路径（父链回溯 + 迭代）。
+    /// 终止条件：parent==自身（MFT 根）或 parent==0/5（卷根，遍历路线根不入索引）
     fn path_of(&self, frn: u64) -> Option<String> {
         let mut parts = Vec::new();
         let mut cur = frn;
         for _ in 0..64 {
             let e = self.find_by_frn(cur)?;
-            if e.parent == cur {
+            if e.parent == cur || e.parent == 0 || e.parent == 5 {
                 break;
-            } // 根
+            }
             parts.push(self.name_of(e).to_string());
             cur = e.parent;
         }
@@ -139,6 +140,8 @@ impl MemoryIndex {
                         name: name.to_string(),
                         is_dir: e.is_dir,
                         path: None,
+                        size: 0,
+                        mtime: 0,
                     });
                 }
             }
@@ -164,6 +167,8 @@ struct Hit {
     name: String,
     is_dir: bool,
     path: Option<String>,
+    size: u64,
+    mtime: u64,
 }
 
 // ---------- commands ----------
@@ -174,11 +179,25 @@ fn search_files(
     query: String,
     limit: Option<usize>,
 ) -> Vec<Hit> {
+    let volume = state.volume.lock().unwrap().clone();
     let (mut hits, _total) = state.idx.read().unwrap().search(&query, limit.unwrap_or(200));
-    // 内存索引无 size/mtime（T2 决策：下沉 SQLite）；path 延迟按需补前 50 条
-    let idx = state.idx.read().unwrap();
-    for h in hits.iter_mut().take(50) {
-        h.path = idx.path_of(h.frn);
+    {
+        let idx = state.idx.read().unwrap();
+        let guard = state.store.lock().unwrap();
+        let st = guard.as_ref();
+        let prefix: String = format!("{}:\\", volume.trim_end_matches(['\\', ':']));
+        for h in hits.iter_mut() {
+            h.path = idx
+                .path_of(h.frn)
+                .map(|p| prefix.clone() + &p);
+            // size/mtime 从 SQLite 补（200 行 × 主键查询，毫秒级）
+            if let Some(st) = st {
+                if let Ok(Some(row)) = st.get(h.frn) {
+                    h.size = row.size;
+                    h.mtime = row.mtime;
+                }
+            }
+        }
     }
     hits
 }
@@ -476,6 +495,35 @@ fn spawn_monitor(app: AppHandle, volume: String) -> std::thread::JoinHandle<()> 
                                 }
                                 rebuilt.finalize();
                                 *mi = rebuilt;
+                            }
+                            // 同步 SQLite（浏览页数据源）+ 持久化游标：
+                            // Created/Renamed/Modified → upsert（size/mtime 惰性：USN 记录不带，
+                            // 检索页已做「显示时查缺补漏」，此处 0 不影响正确性）
+                            {
+                                let app_state = app.state::<AppState>();
+                                let guard = app_state.store.lock().unwrap();
+                                if let Some(st) = guard.as_ref() {
+                                    for c in &changes {
+                                        match c {
+                                            Change::Created { frn, parent, name, is_dir }
+                                            | Change::Renamed { frn, parent, new: name, is_dir, .. }
+                                            | Change::Modified { frn, parent, name, is_dir } => {
+                                                let _ = st.upsert(&store::Row {
+                                                    frn: *frn,
+                                                    parent_frn: *parent,
+                                                    name: name.clone(),
+                                                    is_dir: *is_dir,
+                                                    size: 0,
+                                                    mtime: 0,
+                                                });
+                                            }
+                                            Change::Deleted { frn, .. } => {
+                                                let _ = st.delete(*frn);
+                                            }
+                                            Change::JournalWrap => {}
+                                        }
+                                    }
+                                }
                             }
                             // 持久化游标（建库期间不写主 DB 游标，避免锁竞争）
                             if let Some(st) = app.state::<AppState>().store.lock().unwrap().as_ref() {

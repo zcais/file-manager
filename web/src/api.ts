@@ -8,6 +8,8 @@ export interface Hit {
   name: string;
   is_dir: boolean;
   path: string | null;
+  size: number;
+  mtime: number;
 }
 
 export interface ChildRow {
