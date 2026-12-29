@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/spike-usn", "crates/store", "crates/monitor"]
+members = ["crates/spike-usn", "crates/store", "crates/monitor", "../web/src-tauri"]
 
 # spike 阶段：依赖包开 O1（检索性能不失真），本包保持快速编译
 [profile.dev.package."*"]

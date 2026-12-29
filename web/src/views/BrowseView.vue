@@ -81,114 +81,92 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Document, DocumentCopy, FolderOpened } from '@element-plus/icons-vue'
-import { browseChildren, type BrowseNode } from '../mock/data'
-import type { FileHit } from '../mock/data'
+import { api, type ChildRow } from '../api'
 
 const showHidden = ref(false)
 const pathInput = ref('')
 const ctx = ref<{ x: number; y: number; row: BrowseNode } | null>(null)
 
-/* ---------- 目录树（含超长名验证节点） ---------- */
-const tree = [
-  {
-    label: 'D:\\ 工作盘',
-    children: [
-      {
-        label: '工作',
-        children: [{ label: '产品' }, { label: '市场' }, { label: '测试' }, { label: '人事' }]
-      },
-      {
-        label: 'VM',
-        children: [{ label: 'win11-dev.vhdx' }, { label: '2025Q2-产品线-市场推广与品牌合作专项-会议纪要与行动项清单-终稿v3(合并审阅定稿版).docx' }]
-      },
-      { label: '下载' }
-    ]
-  },
-  {
-    label: 'C:\\ 系统',
-    children: [{ label: 'Users' }, { label: 'Windows（已排除）', disabled: true }]
-  },
-  {
-    label: 'E:\\ 资料盘',
-    children: [{ label: '备份' }, { label: '虚拟机备份' }]
-  }
-]
+type BrowseNode = {
+  frn: number
+  parent: number
+  label: string
+  isDir: boolean
+  size: number
+  mtime: number
+}
 
-/* ---------- 路径与面包屑（动态） ---------- */
-const KNOWN_DIRS = ['工作', '产品', '市场', '测试', '人事', '下载', 'VM', 'Users', '备份', '虚拟机备份']
-const segments = ref<string[]>(['工作', '产品'])
-const crumbSegments = computed(() => ['D:\\', ...segments.value])
+/* ---------- 真实数据：当前目录 FRN + list_children（索引直出） ---------- */
+const currentFrn = ref(0) // 0 = 卷根
+const volumeRoot = ref('D:')
+const rows = ref<BrowseNode[]>([])
+const loading = ref(false)
+
+async function loadChildren() {
+  loading.value = true
+  try {
+    const list = await api.listChildren(currentFrn.value)
+    rows.value = list.map((r: ChildRow) => ({
+      frn: r.frn,
+      parent: r.parent,
+      label: r.name,
+      isDir: r.is_dir,
+      size: r.size,
+      mtime: new Date(r.mtime * 1000).toLocaleString('zh-CN', { hour12: false })
+    }))
+  } catch (e) {
+    rows.value = []
+    ElMessage.error(String(e))
+  } finally {
+    loading.value = false
+  }
+}
+onMounted(loadChildren)
+
+/* ---------- 面包屑：FRN 链动态回溯 ---------- */
+const segments = ref<{ frn: number; label: string }[]>([])
+const crumbSegments = computed(() => [volumeRoot.value + '\\', ...segments.value.map((s) => s.label)])
 
 function goToLevel(i: number) {
-  segments.value = i === 0 ? [] : segments.value.slice(0, i)
+  if (i === 0) {
+    currentFrn.value = 0
+    segments.value = []
+  } else {
+    segments.value = segments.value.slice(0, i)
+    currentFrn.value = segments.value[segments.value.length - 1].frn
+  }
+  loadChildren()
 }
 
-const TREE_PATH: Record<string, string[]> = {
-  工作: ['工作'],
-  产品: ['工作', '产品'],
-  市场: ['工作', '市场'],
-  测试: ['工作', '测试'],
-  人事: ['工作', '人事'],
-  下载: ['下载'],
-  VM: ['VM'],
-  Users: ['Users'],
-  备份: ['备份'],
-  虚拟机备份: ['备份', '虚拟机备份']
-}
-
-function onNode(n: { label: string }) {
-  const p = TREE_PATH[n.label]
-  if (p) segments.value = p
+function enterDir(node: BrowseNode) {
+  currentFrn.value = node.frn
+  segments.value = [...segments.value, { frn: node.frn, label: node.label }]
+  pathInput.value = currentPath()
+  loadChildren()
 }
 
 function currentPath(): string {
-  return 'D:\\' + segments.value.join('\\')
+  return volumeRoot.value + '\\' + segments.value.map((s) => s.label).join('\\')
 }
 
 function copyCurrentPath() {
   navigator.clipboard
     ?.writeText(currentPath())
     .then(() => ElMessage.success('已复制：' + currentPath()))
-    .catch(() => ElMessage.warning('复制失败（浏览器剪贴板权限受限，原型环境属正常）'))
+    .catch(() => ElMessage.warning('复制失败（剪贴板权限受限）'))
 }
 
 function openPath() {
-  const p = pathInput.value.trim()
-  if (!p) return
-  const norm = p.replace(/\//g, '\\')
-  const segs = norm.split('\\').filter(Boolean)
-  // 卷根：D:\ 或 D:
-  if (segs.length === 1 && /^[a-zA-Z]:$/.test(segs[0])) {
-    segments.value = []
-    ElMessage.success('已打开卷根目录：' + segs[0].toUpperCase() + '\\')
-    return
-  }
-  const body = segs[0].endsWith(':') ? segs.slice(1) : segs
-  const known = body.length > 0 && body.every((s) => KNOWN_DIRS.includes(s))
-  if (known) {
-    segments.value = body
-    ElMessage.success('已打开：D:\\' + body.join('\\'))
-  } else {
-    ElMessage.error('路径不存在或不在已索引范围（原型仅内置 D:\\ 部分目录）')
-  }
+  ElMessage.info('路径打开需先经索引定位（T5.1 规划：path→FRN 反查）')
 }
 
 /* ---------- 目录内容 + 表头排序 ---------- */
-const rows = computed<BrowseNode[]>(() => (segments.value.join('\\') === '工作\\产品' ? browseChildren : []))
 const itemCount = computed(() => `${rows.value.length} 项`)
 
 const byName = (a: BrowseNode, b: BrowseNode) => a.label.localeCompare(b.label, 'zh')
-const byTime = (a: BrowseNode, b: BrowseNode) => a.time.localeCompare(b.time)
-const byItems = (a: BrowseNode, b: BrowseNode) => (a.items ?? -1) - (b.items ?? -1)
-function sizeToMB(s?: string): number {
-  if (!s) return -1
-  const m = s.match(/([\d.]+)\s*(B|KB|MB|GB)/i)
-  if (!m) return -1
-  const v = parseFloat(m[1])
-  const u = m[2].toUpperCase()
-  return u === 'GB' ? v * 1024 : u === 'MB' ? v : u === 'KB' ? v / 1024 : v / 1048576
-}
-const bySize = (a: BrowseNode, b: BrowseNode) => sizeToMB(a.size) - sizeToMB(b.size)
+const byTime = (a: BrowseNode, b: BrowseNode) => b.mtime - a.mtime
+const byItems = (_a: BrowseNode, _b: BrowseNode) => 0 // M2：目录子项计数下沉 store 后启用
+const bySize = (a: BrowseNode, b: BrowseNode) => a.size - b.size
 
 /* ---------- 右键菜单 ---------- */
 function onRowCtx(row: BrowseNode, _col: unknown, e: MouseEvent) {

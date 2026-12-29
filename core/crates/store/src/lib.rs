@@ -169,4 +169,46 @@ impl Store {
             |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
         )
     }
+
+    /// 目录浏览：按 parent_frn 列出直接子项（目录在前，各按名称排序）
+    pub fn list_children(&self, parent_frn: u64) -> rusqlite::Result<Vec<Row>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT frn,parent_frn,name,attrs,size,mtime FROM files
+             WHERE volume_id=?1 AND parent_frn=?2
+             ORDER BY (attrs & 0x10) DESC, name COLLATE BINARY ASC",
+        )?;
+        let mut rows = stmt.query(params![self.volume_id, parent_frn as i64])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(Row {
+                frn: r.get::<_, i64>(0)? as u64,
+                parent_frn: r.get::<_, i64>(1)? as u64,
+                name: r.get(2)?,
+                is_dir: r.get::<_, i64>(3)? & 0x10 != 0,
+                size: r.get::<_, i64>(4)? as u64,
+                mtime: r.get::<_, i64>(5)? as u64,
+            });
+        }
+        Ok(out)
+    }
+
+    /// 单项信息（路径重建：已知 FRN 取 parent + 名称）
+    pub fn get(&self, frn: u64) -> rusqlite::Result<Option<Row>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT frn,parent_frn,name,attrs,size,mtime FROM files WHERE volume_id=?1 AND frn=?2",
+        )?;
+        let mut out = None;
+        let mut rows = stmt.query(params![self.volume_id, frn as i64])?;
+        if let Some(r) = rows.next()? {
+            out = Some(Row {
+                frn: r.get::<_, i64>(0)? as u64,
+                parent_frn: r.get::<_, i64>(1)? as u64,
+                name: r.get(2)?,
+                is_dir: r.get::<_, i64>(3)? & 0x10 != 0,
+                size: r.get::<_, i64>(4)? as u64,
+                mtime: r.get::<_, i64>(5)? as u64,
+            });
+        }
+        Ok(out)
+    }
 }
