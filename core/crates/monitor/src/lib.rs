@@ -112,6 +112,7 @@ pub fn enable_manage_volume_privilege() -> Result<(), DWORD> {
     const ERROR_NOT_ALL_ASSIGNED: u32 = 1300;
 
     #[repr(C)]
+    #[allow(non_snake_case)]
     struct TokPrivOneLuid {
         PrivilegeCount: u32,
         Luid: u64,
@@ -428,4 +429,141 @@ pub fn close_handle(h: HANDLE) {
     unsafe {
         CloseHandle(h);
     }
+}
+
+// ---------- 全量建库：ENUM 优先，被 USN 门禁拦时降级为目录遍历 ----------
+
+/// 一个文件/目录的建库行（遍历产物流式回调）
+pub struct WalkRow {
+    pub frn: u64,
+    pub parent_frn: u64,
+    pub name: String,
+    pub is_dir: bool,
+}
+
+/// 全量建库入口（带自动降级）：
+/// 1) ENUM_USN_DATA（最快，千万级 30s~2min；需管理员且未被门禁拦）
+/// 2) 失败 → 目录遍历（FindFirstFileEx 递归；FRN 由 OpenFileById 补齐——遍历无法直接拿 FRN 时用 0 占位）
+/// 返回 (路径, 行数)。回调逐行产出，上层负责写 store + 内存索引。
+///
+/// 注：目录遍历路线拿不到真实 FRN（NTFS FRN 只能经 ENUM 或 OpenFileById 获取），
+/// 此时 frn 用递增合成 ID（高位打 0x8000_0000_0000_0000 标记），parent 由遍历结构维护。
+pub fn build_inventory(
+    root: &str,
+    mut on_row: impl FnMut(WalkRow),
+    on_progress: &mut dyn FnMut(usize, String),
+) -> Result<(String, usize), String> {
+    // 路线 1：ENUM
+    if let Ok(h) = open_volume(root) {
+        let mut n = 0usize;
+        let r = enum_mft(h, &mut |frn, parent, name, is_dir| {
+            let s: String = String::from_utf16_lossy(name);
+            on_row(WalkRow { frn, parent_frn: parent, name: s, is_dir });
+            n += 1;
+            if n % 200_000 == 0 {
+                on_progress(n, format!("MFT 枚举 {n} 项"));
+            }
+        });
+        close_handle(h);
+        if r.is_ok() {
+            return Ok(("mft".into(), n));
+        }
+    }
+    // 路线 2：目录遍历降级
+    on_progress(0, "ENUM 被拦（USN 门禁），降级目录遍历".into());
+    let n = walk_tree(root, &mut on_row, on_progress)?;
+    Ok(("walk".into(), n))
+}
+
+const SYNTH_MASK: u64 = 0x8000_0000_0000_0000;
+
+fn walk_tree(
+    root: &str,
+    on_row: &mut dyn FnMut(WalkRow),
+    on_progress: &mut dyn FnMut(usize, String),
+) -> Result<usize, String> {
+    use std::sync::atomic::{AtomicU64, Ordering as AO};
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FindFirstFileExW(
+            pattern: *const u16, level: i32, data: *mut c_void, cls: i32, srch: *mut c_void, flags: u32,
+        ) -> HANDLE;
+        fn FindNextFileW(h: HANDLE, data: *mut c_void) -> i32;
+        fn FindClose(h: HANDLE) -> i32;
+    }
+    const FIND_FIRST_EX_LARGE_FETCH: u32 = 2;
+    // WIN32_FIND_DATAW 关键偏移：attrs@0(u32), size@28(u64), name@44(260 u16), alt@380(14 u16)
+    const WFD_LEN: usize = 592;
+
+    let counter = AtomicU64::new(1); // 合成 FRN 计数
+    let total = std::sync::atomic::AtomicUsize::new(0);
+    let root_path = root.trim_end_matches(['\\', ':']).to_string() + ":";
+
+    struct DirJob {
+        dir_path: String,       // 完整路径（用于拼子项 pattern）
+        synth_frn: u64,         // 该目录的合成 FRN
+    }
+    // 手工栈替代递归（深度上限＝磁盘深度，防栈溢出）
+    let mut stack: Vec<DirJob> = vec![DirJob { dir_path: root_path.clone(), synth_frn: 0 }];
+
+    while let Some(job) = stack.pop() {
+        let pattern_wide: Vec<u16> = format!("{}\\*", job.dir_path)
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut wfd = vec![0u8; WFD_LEN];
+        let h = unsafe {
+            FindFirstFileExW(
+                pattern_wide.as_ptr(), 0, wfd.as_mut_ptr() as *mut c_void, 0,
+                std::ptr::null_mut(), FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            continue; // 无权限/不可访问目录跳过
+        }
+        loop {
+            let attrs = u32::from_le_bytes(wfd[0..4].try_into().unwrap());
+            let size = u64::from_le_bytes(wfd[28..36].try_into().unwrap());
+            let name_raw: Vec<u16> = {
+                let mut v = Vec::with_capacity(260);
+                for i in 0..260usize {
+                    let c = u16::from_le_bytes(wfd[44 + i * 2..46 + i * 2].try_into().unwrap());
+                    if c == 0 {
+                        break;
+                    }
+                    v.push(c);
+                }
+                v
+            };
+            let name = String::from_utf16_lossy(&name_raw);
+            let is_dir = attrs & 0x10 != 0;
+            let skip_special = name == "." || name == "..";
+            if !skip_special {
+                let frn = counter.fetch_add(1, AO::Relaxed) | SYNTH_MASK;
+                on_row(WalkRow {
+                    frn,
+                    parent_frn: job.synth_frn,
+                    name: name.clone(),
+                    is_dir,
+                });
+                let _ = size; // size 在遍历路线直接可用（顺手给上层）
+                let n = total.fetch_add(1, AO::Relaxed) + 1;
+                if n % 50_000 == 0 {
+                    on_progress(n, format!("遍历 {n} 项 · 当前 {}", job.dir_path));
+                }
+                if is_dir {
+                    stack.push(DirJob {
+                        dir_path: format!("{}\\{}", job.dir_path, name),
+                        synth_frn: frn,
+                    });
+                }
+            }
+            if unsafe { FindNextFileW(h, wfd.as_mut_ptr() as *mut c_void) } == 0 {
+                break;
+            }
+        }
+        unsafe { FindClose(h) };
+    }
+    Ok(total.into_inner())
 }

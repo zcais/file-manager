@@ -40,7 +40,18 @@ export const api = {
     invoke<ChildRow[]>("list_children", { parentFrn }),
   pathOf: (frn: number) => invoke<string>("path_of", { frn }),
   status: () => invoke<IndexStatus>("index_status"),
+  rebuild: () => invoke<string>("rebuild_index"),
 };
+
+export interface RebuildProgress {
+  count: number;
+  message: string;
+}
+export interface RebuildDone {
+  count: number;
+  seconds: number;
+  route: string;
+}
 
 export const events = {
   onChanged: (cb: (changes: FsChange[]) => void): Promise<UnlistenFn> =>
@@ -49,4 +60,12 @@ export const events = {
     listen<string>("fs://monitor-ready", (e) => cb(e.payload)),
   onMonitorError: (cb: (msg: string) => void): Promise<UnlistenFn> =>
     listen<string>("fs://monitor-error", (e) => cb(e.payload)),
+  onRebuildProgress: (cb: (p: RebuildProgress) => void): Promise<UnlistenFn> =>
+    listen<RebuildProgress>("fs://rebuild-progress", (e) => cb(e.payload)),
+  onRebuildDone: (cb: (d: RebuildDone) => void): Promise<UnlistenFn> =>
+    listen<RebuildDone>("fs://rebuild-done", (e) => cb(e.payload)),
+  onRebuildError: (cb: (msg: string) => void): Promise<UnlistenFn> =>
+    listen<string>("fs://rebuild-error", (e) => cb(e.payload)),
+  onRebuildBusy: (cb: (busy: boolean) => void): Promise<UnlistenFn> =>
+    listen<boolean>("fs://rebuild-busy", (e) => cb(e.payload)),
 };

@@ -243,6 +243,91 @@ fn index_status(state: State<'_, AppState>, listening: State<'_, Listening>) -> 
 
 struct Listening(pub Arc<std::sync::atomic::AtomicBool>);
 
+// ---------- 全量建库（T5.1）：ENUM 优先/降级遍历，后台线程 + 进度事件 ----------
+
+#[tauri::command]
+fn rebuild_index(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+    let volume = state.volume.lock().unwrap().clone();
+    let db_path = state.db_path.lock().unwrap().clone();
+    // 防重入：已在建库时直接拒绝（前端按钮置灰由 busy 事件控制）
+    if REBUILDING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Err("建库已在进行中".into());
+    }
+    let apph = app.clone();
+    std::thread::spawn(move || {
+        let _ = apph.emit("fs://rebuild-busy", true);
+        let t0 = Instant::now();
+        // 临时 DB（建完原子替换语义：直接用新文件名，完成后 swap）
+        let tmp_db = format!("{db_path}.building");
+        let _ = std::fs::remove_file(&tmp_db);
+        let store = match Store::open(&tmp_db, &volume) {
+            Ok(s) => s,
+            Err(e) => {
+                REBUILDING.store(false, std::sync::atomic::Ordering::SeqCst);
+                let _ = apph.emit("fs://rebuild-error", format!("临时 DB 打开失败：{e}"));
+                return;
+            }
+        };
+        let mut new_idx = MemoryIndex::new();
+        let mut rows_buf: Vec<store::Row> = Vec::with_capacity(50_000);
+        let mut route = String::new();
+        let volume_root = volume.clone();
+        let r = monitor::build_inventory(
+            &volume_root,
+            |row| {
+                let wide: Vec<u16> = row.name.encode_utf16().collect();
+                new_idx.add(row.frn, row.parent_frn, &wide, row.is_dir);
+                rows_buf.push(store::Row {
+                    frn: row.frn,
+                    parent_frn: row.parent_frn,
+                    name: row.name,
+                    is_dir: row.is_dir,
+                    size: 0, // 遍历路线 size 可得，MFT 路线恒 0——统一 M1 先 0（M2 增量补）
+                    mtime: 0,
+                });
+                if rows_buf.len() >= 50_000 {
+                    let _ = store.bulk_insert(&rows_buf, 10_000);
+                    rows_buf.clear();
+                }
+            },
+            &mut |n, msg| {
+                let _ = apph.emit("fs://rebuild-progress", serde_json::json!({ "count": n, "message": msg }));
+            },
+        );
+        match r {
+            Ok((rt, n)) => {
+                route = rt;
+                if !rows_buf.is_empty() {
+                    let _ = store.bulk_insert(&rows_buf, 10_000);
+                }
+                new_idx.finalize();
+                // 原子替换：swap 内存索引 + DB 文件
+                {
+                    let app_state = apph.state::<AppState>();
+                    *app_state.idx.write().unwrap() = new_idx;
+                    *app_state.store.lock().unwrap() = Some(store);
+                }
+                let _ = std::fs::remove_file(&db_path);
+                for suffix in ["", "-wal", "-shm"] {
+                    let _ = std::fs::rename(format!("{tmp_db}{suffix}"), format!("{db_path}{suffix}"));
+                }
+                let secs = t0.elapsed().as_secs_f64();
+                let _ = apph.emit(
+                    "fs://rebuild-done",
+                    serde_json::json!({ "count": n, "seconds": secs, "route": route }),
+                );
+            }
+            Err(e) => {
+                let _ = apph.emit("fs://rebuild-error", format!("建库失败：{e}"));
+            }
+        }
+        REBUILDING.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+    Ok("建库已启动".into())
+}
+
+static REBUILDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 // ---------- 监听线程：fsutil-fallback 拿游标 → READ 循环 → 变更推事件 + 更新索引 ----------
 
 fn spawn_monitor(app: AppHandle, volume: String) -> std::thread::JoinHandle<()> {
@@ -367,6 +452,13 @@ fn main() {
         .plugin(tauri_plugin_shell::init())
         .manage(state)
         .manage(Listening(Arc::new(std::sync::atomic::AtomicBool::new(false))))
+        .invoke_handler(tauri::generate_handler![
+            search_files,
+            list_children,
+            path_of,
+            index_status,
+            rebuild_index
+        ])
         .setup(move |app| {
             // 打开/初始化 DB
             if let Some(dir) = std::path::Path::new(&db_path).parent() {
