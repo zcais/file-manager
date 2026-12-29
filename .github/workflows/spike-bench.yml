@@ -6,6 +6,9 @@ on:
     branches: [master]
     paths: ['.github/workflows/spike-bench.yml']
 
+permissions:
+  contents: write
+
 jobs:
   bench:
     runs-on: windows-latest
