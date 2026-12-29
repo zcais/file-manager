@@ -3,7 +3,6 @@
 //   无 -i：建库 + 内置基准检索后退出；-i：建库后进入检索 REPL
 
 use rayon::prelude::*;
-use std::collections::HashMap;
 use std::io::{self, Write};
 use std::time::Instant;
 
@@ -91,7 +90,7 @@ fn open_volume(root: &str) -> HANDLE {
     h
 }
 
-/// 紧凑文件记录（千万级预算：每条 40 字节）
+/// 紧凑文件记录（千万级预算：每条 24 字节；size 下沉 SQLite，架构决策）
 #[derive(Clone)]
 struct Entry {
     frn: u64,
@@ -99,14 +98,15 @@ struct Entry {
     name_off: u32,
     name_len: u16,
     is_dir: bool,
-    size: u64,
 }
 
-/// 内存索引：名字 arena + 记录表 + FRN 映射
+/// 内存索引：名字 arena + 记录表 + FRN 映射（排序数组+二分，12B/条；HashMap 同职责实测 ~36B/条）
+/// starts 为检索瘦列（u32 偏移，4B/条）：检索只触碰 starts+names（~195MB），绕开 229MB 的 entries 元数据列
 struct Index {
     names: Vec<u8>,
     entries: Vec<Entry>,
-    by_frn: HashMap<u64, usize>,
+    frn_pairs: Vec<(u64, u32)>,
+    starts: Vec<u32>,
 }
 
 impl Index {
@@ -114,10 +114,11 @@ impl Index {
         Self {
             names: Vec::with_capacity(64 << 20),
             entries: Vec::with_capacity(1 << 20),
-            by_frn: HashMap::with_capacity(1 << 21),
+            frn_pairs: Vec::with_capacity(1 << 21),
+            starts: Vec::with_capacity(1 << 21),
         }
     }
-    fn add(&mut self, frn: u64, parent: u64, name: &[u16], is_dir: bool, size: u64) {
+    fn add(&mut self, frn: u64, parent: u64, name: &[u16], is_dir: bool) {
         let off = self.names.len() as u32;
         let bytes = String::from_utf16_lossy(name).into_bytes();
         self.names.extend_from_slice(&bytes);
@@ -127,9 +128,22 @@ impl Index {
             name_off: off,
             name_len: (self.names.len() - off as usize) as u16,
             is_dir,
-            size,
         });
-        self.by_frn.insert(frn, self.entries.len() - 1);
+        self.frn_pairs.push((frn, self.entries.len() as u32 - 1));
+        self.starts.push(off);
+    }
+    /// 建库收尾：FRN 数组排序；补 starts 末尾哨兵（检索用 starts[i+1]，需 n+1 项）
+    fn finalize(&mut self) {
+        self.frn_pairs.sort_unstable();
+        self.starts.push(self.names.len() as u32);
+    }
+    fn lookup_frn(&self, frn: u64) -> Option<usize> {
+        let pos = self.frn_pairs.partition_point(|&(f, _)| f < frn);
+        if pos < self.frn_pairs.len() && self.frn_pairs[pos].0 == frn {
+            Some(self.frn_pairs[pos].1 as usize)
+        } else {
+            None
+        }
     }
     fn name_of(&self, i: usize) -> &str {
         let e = &self.entries[i];
@@ -218,7 +232,6 @@ unsafe fn parse_v2_records(buf: &[u8], idx: &mut Index) -> u64 {
                 parent,
                 name,
                 attrs & ATTR_DIR != 0,
-                0, // MFT 枚举不带 size，详情下沉 SQLite（架构决策）
             );
         }
         p += rec_len;
@@ -271,6 +284,7 @@ fn build_index(root: &str) -> (Index, f64) {
         CloseHandle(h);
     }
 
+    idx.finalize();
     let elapsed = t0.elapsed();
     (idx, elapsed.as_secs_f64())
 }
@@ -294,21 +308,28 @@ fn contains_ci(hay: &[u8], needle_lower: &[u8]) -> bool {
     false
 }
 
-/// 并行子串检索（rayon 全量扫，热路径零分配）
-fn search(idx: &Index, query: &str) -> (Vec<usize>, f64) {
+/// 并行子串检索：瘦列扫描 + 原子配额早停（达 limit 后全部线程的匹配短路返回）
+/// 结果为「先命中者」（并行序不确定）——spike/列表场景足够，产品期再演进分页策略
+fn search(idx: &Index, query: &str, limit: usize) -> (Vec<usize>, f64) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let ql: Vec<u8> = query.to_lowercase().into_bytes();
     let t = Instant::now();
-    let mut hits: Vec<usize> = idx
-        .entries
-        .par_iter()
-        .enumerate()
-        .filter(|(_, e)| {
-            let name = &idx.names[e.name_off as usize..(e.name_off + e.name_len as u32) as usize];
-            contains_ci(name, &ql)
-        })
-        .map(|(i, _)| i)
-        .collect();
-    hits.truncate(200);
+    let names = &idx.names;
+    let starts = &idx.starts;
+    let quota = AtomicUsize::new(limit);
+    let collected = std::sync::Mutex::new(Vec::with_capacity(limit));
+    (0..idx.entries.len()).into_par_iter().for_each(|i| {
+        // 逐条配额检查（热点查询 5ms 的关键：满额即全线跳过；Relaxed 读在 x86 上是一次普通加载）
+        if quota.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let name = &names[starts[i] as usize..starts[i + 1] as usize];
+        if contains_ci(name, &ql) && quota.fetch_sub(1, Ordering::Relaxed) > 0 {
+            collected.lock().unwrap().push(i);
+        }
+    });
+    let mut hits = collected.into_inner().unwrap();
+    hits.sort_unstable();
     (hits, t.elapsed().as_secs_f64() * 1000.0)
 }
 
@@ -681,6 +702,104 @@ fn main() {
         return;
     }
 
+    // --bench [millions]：合成 N 百万条记录压测（内存预算 + 检索延迟；无需管理员，免疫安全软件）
+    if args.len() >= 2 && args[1] == "--bench" {
+        let millions: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10);
+        let n = millions * 1_000_000;
+        println!("== 合成压测：{millions}M 条（检索延迟 + 内存预算） ==");
+        let t0 = Instant::now();
+        let mut idx = Index::new();
+        idx.entries.reserve(n);
+        idx.frn_pairs.reserve(n);
+        idx.starts.reserve(n + 1);
+        idx.names.reserve(n * 16);
+        const SEGS: [&str; 16] = ["项目","方案","会议","报告","数据","备份","最终","草稿","客户","合同","日志","设计","验收","总结","计划","归档"];
+        const EXTS: [&str; 8] = [".docx",".pdf",".xlsx",".jpg",".png",".txt",".zip",".csv"];
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        for i in 0..n {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let nseg = 1 + ((seed >> 60) as usize) % 3;
+            let mut name = String::with_capacity(24);
+            for k in 0..nseg {
+                name.push_str(SEGS[((seed >> (k * 11)) & 0xF) as usize % SEGS.len()]);
+            }
+            if seed & 0x7 == 0 {
+                name.push_str(&(((seed >> 24) % 900) as usize).to_string());
+            }
+            name.push_str(EXTS[((seed >> 40) & 0x7) as usize]);
+            let bytes = name.as_bytes();
+            let off = idx.names.len() as u32;
+            idx.names.extend_from_slice(bytes);
+            let frn = 256 + (i as u64) * 2;
+            idx.entries.push(Entry {
+                frn,
+                parent: 256 + (((seed >> 8) as usize) % (n / 13 + 1)) as u64 * 2,
+                name_off: off,
+                name_len: bytes.len() as u16,
+                is_dir: i % 11 == 0,
+            });
+            idx.frn_pairs.push((frn, i as u32));
+            idx.starts.push(off);
+        }
+        idx.finalize();
+        let names_mb = idx.names.len() as f64 / 1048576.0;
+        let entries_mb = (idx.entries.len() * std::mem::size_of::<Entry>()) as f64 / 1048576.0;
+        let frn_mb = idx.frn_pairs.len() as f64 * 12.0 / 1048576.0;
+        let starts_mb = idx.starts.len() as f64 * 4.0 / 1048576.0;
+        println!(
+            "建库：{} 条 · {:.1}s",
+            fmt(n),
+            t0.elapsed().as_secs_f64()
+        );
+        println!(
+            "内存：names {names_mb:.0}MB + entries {entries_mb:.0}MB（{}B/条）+ frn映射≈{frn_mb:.0}MB + 瘦列≈{starts_mb:.0}MB = 索引合计≈{:.0}MB（预算 ≤800MB）",
+            std::mem::size_of::<Entry>(),
+            names_mb + entries_mb + frn_mb + starts_mb
+        );
+        unsafe {
+            #[repr(C)]
+            struct Pmc {
+                cb: DWORD,
+                page_fault: DWORD,
+                peak_wset: usize,
+                wset: usize,
+                _rest: [usize; 10],
+            }
+            #[link(name = "psapi")]
+            extern "system" {
+                fn GetCurrentProcess() -> HANDLE;
+                fn GetProcessMemoryInfo(h: HANDLE, p: *mut core::ffi::c_void, cb: DWORD) -> BOOL;
+            }
+            let mut pm = Pmc { cb: std::mem::size_of::<Pmc>() as DWORD, page_fault: 0, peak_wset: 0, wset: 0, _rest: [0; 10] };
+            if GetProcessMemoryInfo(GetCurrentProcess(), &mut pm as *mut Pmc as *mut core::ffi::c_void, pm.cb) != 0 {
+                println!("进程工作集：{:.0}MB（峰值 {:.0}MB）", pm.wset as f64 / 1048576.0, pm.peak_wset as f64 / 1048576.0);
+            }
+        }
+        // FRN 二分查找验证：1000 次随机存在 FRN
+        let tl = Instant::now();
+        let mut found = 0;
+        for k in 0..1000u64 {
+            let f = 256 + ((k * 937) % n as u64) * 2;
+            if idx.lookup_frn(f).is_some() {
+                found += 1;
+            }
+        }
+        println!("FRN 二分查找 1000 次：{} 命中 · {:.2}ms", found, tl.elapsed().as_secs_f64() * 1000.0);
+        for q in [".docx", "报告", "最终方案", "xzqv9", "archive-plan-data"] {
+            let mut best = f64::MAX;
+            let mut hits = 0;
+            for _ in 0..3 {
+                let (h, ms) = search(&idx, q, 200);
+                best = best.min(ms);
+                hits = h.len();
+            }
+            println!("检索 {q:?}: {} 命中 · 最快 {best:.2}ms", fmt(hits));
+        }
+        return;
+    }
+
     let root = args[1].clone();
     let interactive = args.iter().any(|a| a == "-i");
 
@@ -696,12 +815,12 @@ fn main() {
         secs,
         idx.names.len() as f64 / 1048576.0,
         (idx.entries.len() * std::mem::size_of::<Entry>()) as f64 / 1048576.0,
-        idx.by_frn.capacity() as f64 * 16.0 / 1048576.0
+        idx.frn_pairs.len() as f64 * 12.0 / 1048576.0
     );
 
     if !interactive {
         for q in [".dll", "报告", ".docx", "windows", "zzz-no-hit"] {
-            let (hits, ms) = search(&idx, q);
+            let (hits, ms) = search(&idx, q, 200);
             println!("检索 {q:?}: {} 命中 · {ms:.2}ms", fmt(hits.len()));
         }
         return;
@@ -719,7 +838,7 @@ fn main() {
         if q.is_empty() {
             break;
         }
-        let (hits, ms) = search(&idx, q);
+        let (hits, ms) = search(&idx, q, 200);
         println!("  {} 命中 · {ms:.2}ms", fmt(hits.len()));
         for i in hits.iter().take(15) {
             println!("    {}", idx.name_of(*i));
