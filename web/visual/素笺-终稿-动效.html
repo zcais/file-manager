@@ -1,0 +1,716 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>文件管理系统 · 素笺 Linen · 动效版</title>
+<style>
+/* ============================================================
+   素笺 Linen · 视觉终稿 tokens
+   排印：13px 密度界面 · 1.2 小三度字阶 · 行高 1.75 · 数字等宽
+   色彩：苔绿六阶 · 语义色成阶 · 零冷色
+   质感：阴影三级 / 圆角三级 / 统一焦点环
+   ============================================================ */
+:root{
+  /* 纸与墨 */
+  --paper:#f7f4ee; --panel:#fffdf9; --panel-2:#f6f1e7;
+  --line:#e5dfd3; --line-soft:#eee8dc;
+  --ink:#35312b; --ink-2:#6b645a; --ink-3:#a29a8a;
+  /* 苔绿六阶（主色 · v4 降饱和灰调版） */
+  --moss-50:#f2f4ee; --moss-100:#e5e9de; --moss-300:#a8b29e;
+  --moss-500:#6e7a62; --moss-600:#5c6a51; --moss-700:#4b5842;
+  /* 语义色 */
+  --ok:#5d8a4e; --warn:#a2780a; --warn-100:#f6ecd7; --dgr:#b5543d; --dgr-700:#9a4430;
+  /* 字阶 */
+  --fs-11:11px; --fs-12:12px; --fs-13:13px; --fs-15:15px; --fs-18:18px; --fs-20:20px;
+  --lh:1.75;
+  /* 阴影三级 */
+  --sh-1:0 1px 6px rgba(88,76,58,.05),0 1px 2px rgba(88,76,58,.03);
+  --sh-2:0 4px 14px rgba(88,76,58,.10);
+  --sh-3:0 12px 36px rgba(88,76,58,.18);
+  /* 圆角三级 */
+  --r-lg:12px; --r-md:8px; --r-pill:99px;
+  /* 焦点环 */
+  --ring:0 0 0 3px rgba(107,125,90,.18);
+  --serif:Georgia,"Source Han Serif SC","Noto Serif SC","SimSun",serif;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden}
+body{font:var(--fs-13)/var(--lh) "Segoe UI","Microsoft YaHei",system-ui,sans-serif;color:var(--ink);background:var(--paper)}
+#app{display:flex;flex-direction:column;height:100%;min-width:1180px}
+button{font:inherit;cursor:pointer;border:none;background:none;color:inherit}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:none;box-shadow:var(--ring)}
+.hidden{display:none!important}
+.num{font-variant-numeric:tabular-nums}
+::-webkit-scrollbar{width:9px;height:9px}
+::-webkit-scrollbar-thumb{background:var(--line);border-radius:5px}
+::-webkit-scrollbar-thumb:hover{background:var(--ink-3)}
+
+/* ---------- 顶栏 ---------- */
+.topbar{height:58px;flex:none;display:flex;align-items:center;gap:18px;padding:0 22px;background:var(--panel);border-bottom:1px solid var(--line);box-shadow:var(--sh-1);position:relative;z-index:5}
+.brand{display:flex;align-items:center;gap:11px}
+.brand .seal{width:32px;height:32px;flex:none;filter:drop-shadow(0 1px 2px rgba(88,76,58,.28))}
+.brand h1{font-family:var(--serif);font-size:var(--fs-18);font-weight:700;letter-spacing:1.5px;color:var(--ink)}
+.brand .proto{font-size:var(--fs-11);color:var(--ink-3);border:1px solid var(--line);border-radius:var(--r-pill);padding:1px 10px;letter-spacing:.5px}
+.search{flex:none;width:500px;height:37px;display:flex;align-items:center;background:var(--panel-2);border:1px solid var(--line);border-radius:10px;overflow:hidden;box-shadow:inset 0 1px 3px rgba(88,76,58,.05);transition:border-color .15s,box-shadow .15s}
+.search:focus-within{border-color:var(--moss-500);box-shadow:inset 0 1px 3px rgba(88,76,58,.05),var(--ring)}
+.search svg{margin:0 11px;color:var(--ink-3);flex:none}
+.search input{flex:1;background:none;border:none;outline:none;color:var(--ink);font-size:var(--fs-13)}
+.search input::placeholder{color:var(--ink-3)}
+.perf{flex:none;padding:0 13px;height:100%;display:flex;align-items:center;color:var(--moss-600);font-size:var(--fs-12);border-left:1px solid var(--line-soft);font-variant-numeric:tabular-nums}
+.top-status{margin-left:auto;display:flex;align-items:center;gap:16px;font-size:var(--fs-12);color:var(--ink-2)}
+.pulse{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ok);margin-right:6px;box-shadow:0 0 0 3px rgba(93,138,78,.15)}
+.task-pill{display:flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:var(--r-pill);padding:5px 14px;color:var(--ink-2);background:var(--panel-2);transition:border-color .15s,color .15s}
+.task-pill:hover{border-color:var(--moss-500);color:var(--moss-600)}
+.task-pill:active{background:var(--moss-50)}
+.task-pill .dot{min-width:16px;height:16px;border-radius:8px;background:var(--dgr);color:#fff;font-size:var(--fs-11);line-height:16px;text-align:center;padding:0 4px;font-variant-numeric:tabular-nums}
+
+/* ---------- 布局与侧栏 ---------- */
+.layout{flex:1;display:flex;min-height:0}
+.sidebar{width:212px;flex:none;background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;transition:width .2s ease}
+.nav-stack{padding:14px 10px;display:flex;flex-direction:column;gap:3px}
+.nav-item{display:flex;align-items:center;gap:10px;height:38px;padding:0 13px;border-radius:9px;color:var(--ink-2);cursor:pointer;transition:background .12s,color .12s}
+.nav-item svg{flex:none;color:var(--ink-3);transition:color .12s}
+.nav-item:hover{background:var(--panel-2)}
+.nav-item.active{background:var(--moss-50);color:var(--moss-700);font-weight:600;box-shadow:inset 2px 0 0 var(--moss-500)}
+.nav-item.active svg{color:var(--moss-600)}
+.nav-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sidebar-bottom{margin-top:auto;display:flex;flex-direction:column}
+.vol-panel{border-top:1px solid var(--line-soft);padding:12px 18px;font-size:var(--fs-12)}
+.vol-panel .title{color:var(--ink-3);font-size:var(--fs-11);letter-spacing:1.5px;margin-bottom:8px}
+.vol-row{display:flex;align-items:center;justify-content:space-between;padding:3px 0;color:var(--ink-2)}
+.vol-row b{color:var(--ink);font-weight:600}
+.chip{font-size:var(--fs-11);padding:1px 9px;border-radius:var(--r-pill)}
+.chip.ok{color:var(--ok);background:var(--moss-50)}
+.chip.warn{color:var(--warn);background:var(--warn-100)}
+.sidebar-toggle{height:36px;border-top:1px solid var(--line-soft);color:var(--ink-3);font-size:14px}
+.sidebar-toggle:hover{background:var(--panel-2);color:var(--ink)}
+.sidebar.collapsed{width:56px}
+.sidebar.collapsed .nav-label,.sidebar.collapsed .vol-panel{display:none}
+.sidebar.collapsed .nav-item{justify-content:center;padding:0}
+.sidebar.collapsed .nav-item.active{box-shadow:none}
+
+/* ---------- 视图容器 ---------- */
+.main{flex:1;min-width:0;overflow:hidden;display:flex;position:relative}
+.view{flex:1;min-width:0;overflow:auto;padding:22px 26px;display:none;flex-direction:column;gap:16px}
+.view.on{display:flex}
+.view-head{display:flex;align-items:baseline;gap:12px}
+.view-head h2{font-family:var(--serif);font-size:var(--fs-18);font-weight:700;letter-spacing:1.5px}
+.view-head .sub{color:var(--ink-3);font-size:var(--fs-12)}
+
+/* 卡片与表格（质感三级之 sh-1 层） */
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-lg);box-shadow:var(--sh-1)}
+table.rt{width:100%;border-collapse:separate;border-spacing:0;background:var(--panel);border:1px solid var(--line);border-radius:var(--r-lg);overflow:hidden;box-shadow:var(--sh-1)}
+/* 窄屏防变形：表格保持可读最小宽度，容器横向滚动兜底 */
+.tbl-scroll{min-width:0;overflow-x:auto;border-radius:var(--r-lg)}
+.tbl-scroll .rt{min-width:660px;border-radius:0}
+.rt th{text-align:left;background:var(--panel-2);color:var(--ink-2);font-weight:600;font-size:var(--fs-12);padding:10px 16px;border-bottom:1px solid var(--line);letter-spacing:.3px}
+.rt th.sortable{cursor:pointer;user-select:none;transition:color .12s,background .12s}
+.rt th.sortable:hover{color:var(--moss-600);background:#f2ecdf}
+.rt th .arr{font-size:9px;margin-left:5px;color:var(--ink-3)}
+.rt th.asc .arr,.rt th.desc .arr{color:var(--moss-600);font-weight:700}
+.rt td{padding:10px 16px;border-bottom:1px solid var(--line-soft);color:var(--ink-2);font-size:var(--fs-12)}
+.rt tbody tr{cursor:pointer;transition:background .1s}
+.rt tbody tr:hover{background:#faf6ec}
+.rt tbody tr:last-child td{border-bottom:none}
+.fcell{display:flex;align-items:center;gap:10px;min-width:0}
+.fcell .nm{color:var(--ink);font-weight:550}
+.fcell mark{background:#ead9a8;color:var(--ink);border-radius:3px;padding:0 2px}
+.src{font-size:var(--fs-11);padding:2px 10px;border-radius:var(--r-pill)}
+.src.wx{color:var(--ok);background:var(--moss-50)}
+.src.dd{color:var(--warn);background:var(--warn-100)}
+.src.lo{color:var(--ink-3);background:var(--panel-2)}
+.vlink{color:var(--moss-600);font-size:var(--fs-12)}
+.vlink:hover{text-decoration:underline}
+.foot-note{color:var(--ink-3);font-size:var(--fs-12);text-align:center}
+
+/* ---------- 检索：筛选行 + 详情面板（终稿新增） ---------- */
+.search-wrap{display:flex;gap:16px;flex:1;min-height:0}
+.search-col{flex:1;min-width:0;display:flex;flex-direction:column;gap:16px}
+.filter-row{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.fsel{height:31px;background:var(--panel);border:1px solid var(--line);border-radius:var(--r-md);color:var(--ink-2);padding:0 11px;font-size:var(--fs-12);outline:none;transition:border-color .15s}
+.fsel:hover{border-color:var(--moss-300)}
+.fsel:focus{border-color:var(--moss-500)}
+.fchk{display:flex;align-items:center;gap:6px;color:var(--ink-2);font-size:var(--fs-12)}
+.fchk input{accent-color:var(--moss-500)}
+.hits{margin-left:auto;color:var(--ink-3);font-size:var(--fs-12)}
+.hits b{color:var(--moss-600)}
+.detail{width:312px;flex:none;background:var(--panel);border:1px solid var(--line);border-radius:var(--r-lg);box-shadow:var(--sh-2);display:flex;flex-direction:column;overflow:auto}
+.detail .dh{padding:14px 17px 10px;border-bottom:1px solid var(--line-soft)}
+.detail .dh .nm{font-weight:650;font-size:var(--fs-13);word-break:break-all}
+.detail .dh .src-row{margin-top:8px;display:flex;gap:8px;align-items:center}
+.preview{margin:14px 17px 0;height:132px;border-radius:var(--r-md);background:var(--panel-2);border:1px dashed var(--line);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:var(--ink-3)}
+.preview svg{color:var(--moss-300)}
+.preview .fmt{font-size:var(--fs-11);letter-spacing:1px}
+.d-rows{padding:12px 17px;display:flex;flex-direction:column;gap:9px;border-bottom:1px solid var(--line-soft)}
+.d-row{display:flex;font-size:var(--fs-12)}
+.d-row .k{width:64px;flex:none;color:var(--ink-3)}
+.d-row .v{flex:1;min-width:0;color:var(--ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.d-row .v.mono{font-family:Consolas,monospace;font-size:var(--fs-11)}
+.mini-ver{padding:12px 17px}
+.mini-ver .t{color:var(--ink-3);font-size:var(--fs-11);letter-spacing:1.5px;margin-bottom:9px}
+.vdots{display:flex;align-items:center;gap:5px}
+.vdot{width:9px;height:9px;border-radius:50%;background:var(--line);cursor:pointer;transition:transform .12s}
+.vdot:hover{transform:scale(1.3)}
+.vdot.fill{background:var(--moss-300)}
+.vdot.cur{background:var(--moss-500);box-shadow:0 0 0 3px rgba(107,125,90,.18)}
+.vdots .ln{flex:1;height:1px;background:var(--line-soft);margin:0 2px}
+.d-acts{margin-top:auto;padding:12px 17px;display:flex;gap:8px;border-top:1px solid var(--line-soft)}
+
+/* ---------- 版本时间线（点睛时刻） ---------- */
+.ver{display:flex;gap:18px;min-height:0;flex:1}
+.glist{width:266px;flex:none;display:flex;flex-direction:column;gap:11px}
+.gcard{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-lg);padding:13px 15px;cursor:pointer;box-shadow:var(--sh-1);transition:border-color .12s,background .12s}
+.gcard:hover{border-color:var(--moss-300)}
+.gcard:active{background:var(--moss-50)}
+.gcard.on{border-color:var(--moss-500);background:var(--moss-50);box-shadow:var(--sh-1),0 0 0 1px var(--moss-500)}
+.gname{font-family:var(--serif);font-weight:700;font-size:var(--fs-13);letter-spacing:.5px}
+.gmeta{color:var(--ink-3);font-size:var(--fs-12);margin:4px 0 8px}
+.tl{flex:1;min-width:0;position:relative;padding-left:30px}
+.tl:before{content:"";position:absolute;left:9px;top:10px;bottom:10px;width:2px;background:linear-gradient(180deg,var(--moss-500),var(--line-soft))}
+.titem{position:relative;padding-bottom:18px}
+.tdot{position:absolute;left:-28px;top:9px;width:12px;height:12px;border-radius:50%;background:var(--paper);border:2px solid var(--ink-3)}
+/* 点睛：最新版 = 墨晕节点 */
+.titem.latest .tdot{border:none;background:radial-gradient(circle at 38% 32%,var(--moss-500),var(--moss-700));box-shadow:0 0 0 4px var(--moss-100),0 0 0 5px rgba(107,125,90,.15)}
+.thead{display:flex;align-items:center;gap:10px;margin-bottom:7px;flex-wrap:wrap}
+.ttime{color:var(--ink-2);font-size:var(--fs-12);font-weight:650;font-variant-numeric:tabular-nums}
+.vtag{font-family:var(--serif);font-size:var(--fs-11);color:var(--ink);background:var(--panel-2);border:1px solid var(--line);border-radius:6px;padding:1px 9px;font-weight:700;font-variant-numeric:lining-nums tabular-nums}
+.badge{font-size:var(--fs-11);padding:2px 9px;border-radius:var(--r-pill)}
+.badge.latest{color:#fff;background:var(--moss-500);font-weight:700;box-shadow:var(--sh-1)}
+.badge.cur{color:var(--ok);background:var(--moss-50)}
+.badge.hl{color:var(--warn);background:var(--warn-100)}
+.badge.cp{color:var(--ink-2);background:var(--panel-2);border:1px solid var(--line)}
+.hash{margin-left:auto;color:var(--ink-3);font-size:var(--fs-11);font-family:Consolas,monospace}
+.tcard{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-lg);padding:12px 15px;box-shadow:var(--sh-1)}
+.titem.latest .tcard{border-color:var(--moss-300);box-shadow:var(--sh-1),0 2px 10px rgba(107,125,90,.10)}
+.tpath{color:var(--ink-3);font-size:var(--fs-12);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.trow{display:flex;align-items:center;gap:14px;margin-top:8px;font-size:var(--fs-12);color:var(--ink-2)}
+.acts{margin-left:auto;display:flex;gap:2px}
+.ab{color:var(--moss-600);font-size:var(--fs-12);padding:3px 9px;border-radius:7px;transition:background .1s}
+.ab:hover{background:var(--moss-50)}
+.ab:active{background:var(--moss-100)}
+.ab.warn{color:var(--warn)}
+.ab.dgr{color:var(--dgr)}
+.ab[disabled]{color:var(--ink-3);cursor:not-allowed;opacity:.5}
+.ab[disabled]:hover{background:none}
+.tchk{accent-color:var(--moss-500);width:14px;height:14px}
+.vhead{display:flex;align-items:center;gap:10px}
+.vhead h3{font-family:var(--serif);font-size:var(--fs-15);font-weight:700;letter-spacing:1px}
+.vhead .sp{flex:1}
+.btn{height:31px;padding:0 15px;border-radius:var(--r-md);border:1px solid var(--line);color:var(--ink-2);background:var(--panel);font-size:var(--fs-12);transition:border-color .12s,color .12s,background .12s}
+.btn:hover{border-color:var(--moss-500);color:var(--moss-600)}
+.btn:active{background:var(--moss-50)}
+.btn.pri{background:var(--moss-500);border-color:var(--moss-500);color:#fff;font-weight:650;box-shadow:var(--sh-1)}
+.btn.pri:hover{background:var(--moss-600);border-color:var(--moss-600);color:#fff}
+.btn.pri:active{background:var(--moss-700)}
+.btn.pri[disabled]{opacity:.4;cursor:not-allowed;box-shadow:none}
+.btn.pri[disabled]:hover{background:var(--moss-500)}
+.vsub{color:var(--ink-3);font-size:var(--fs-12)}
+
+/* ---------- 目录浏览 ---------- */
+.browse{display:flex;min-height:0;flex:1;background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow:hidden;box-shadow:var(--sh-1)}
+.tree{width:254px;flex:none;border-right:1px solid var(--line-soft);overflow:auto;padding:12px;background:var(--panel-2)}
+summary{list-style:none;cursor:pointer;display:flex}
+summary::-webkit-details-marker{display:none}
+.trow2{display:flex;align-items:center;gap:7px;height:31px;padding:0 9px;border-radius:var(--r-md);color:var(--ink-2);font-size:var(--fs-12);min-width:0}
+.trow2:hover{background:var(--panel)}
+.trow2.on{background:var(--moss-50);color:var(--moss-700);font-weight:600}
+.trow2 .tw{flex:none;width:12px;color:var(--ink-3);font-size:10px;text-align:center}
+.trow2 .tw:before{content:"▸"}
+details[open]>summary .tw:before{content:"▾"}
+.trow2.leaf .tw:before{content:""}
+.trow2 .lb{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.d2{padding-left:24px}.d3{padding-left:44px}
+.trow2.off{color:var(--ink-3);cursor:not-allowed}
+.trow2.off .lb{text-decoration:line-through}
+.bmain{flex:1;min-width:0;display:flex;flex-direction:column;gap:12px;padding:18px;overflow:auto}
+.crumbrow{display:flex;align-items:center;gap:8px}
+.crumb{display:flex;align-items:center;gap:6px;font-size:var(--fs-12);color:var(--ink-3)}
+.crumb .seg{cursor:pointer;padding:2px 7px;border-radius:7px}
+.crumb .seg:hover{background:var(--panel-2);color:var(--ink)}
+.crumb .cur{color:var(--moss-600);font-weight:650}
+.cops{display:flex;gap:8px;margin-left:auto}
+.mini{height:29px;background:var(--panel-2);border:1px solid var(--line);border-radius:var(--r-md);color:var(--ink);padding:0 11px;font-size:var(--fs-12);outline:none;transition:border-color .15s}
+.mini:focus{border-color:var(--moss-500)}
+.cnt{color:var(--ink-3);font-size:var(--fs-12)}
+
+/* ---------- 去重 ---------- */
+.stats{display:flex;gap:14px}
+.stat{flex:1;background:var(--panel);border:1px solid var(--line);border-radius:var(--r-lg);padding:15px 17px;box-shadow:var(--sh-1)}
+.stat .lb{color:var(--ink-3);font-size:var(--fs-12);letter-spacing:.5px}
+.stat .v{font-size:22px;font-weight:700;margin-top:4px;font-variant-numeric:tabular-nums lining-nums;font-family:var(--serif)}
+.stat .v.t{color:var(--moss-600)} .stat .v.g{color:var(--ok)}
+.notice{display:flex;gap:10px;background:var(--warn-100);border:1px solid #e6d6ab;border-radius:var(--r-lg);padding:12px 15px;color:var(--ink-2);font-size:var(--fs-12)}
+.notice b{color:var(--warn)}
+
+/* ---------- 任务中心 ---------- */
+.tcard2{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-lg);padding:14px 16px;box-shadow:var(--sh-1)}
+.thead2{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+.thead2 .nm{font-weight:650}
+.thead2 .dt{color:var(--ink-3);font-size:var(--fs-12)}
+.thead2 .op{margin-left:auto;display:flex;gap:4px}
+.prog{height:7px;background:var(--line-soft);border-radius:4px;overflow:hidden}
+.pfill{height:100%;background:linear-gradient(90deg,var(--moss-300),var(--moss-500));border-radius:4px;transition:width .3s}
+.pfill.done{background:var(--ok)}
+.plabel{color:var(--ink-3);font-size:var(--fs-11);margin-top:6px;font-variant-numeric:tabular-nums}
+
+/* ---------- 设置 ---------- */
+.sets{width:100%;max-width:930px;margin:0 auto;display:flex;flex-direction:column;gap:15px}
+.scard{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-lg);box-shadow:var(--sh-1)}
+.scard .h{padding:12px 17px;border-bottom:1px solid var(--line-soft);font-family:var(--serif);font-weight:700;font-size:var(--fs-15);letter-spacing:1px;font-variant-numeric:lining-nums}
+.scard .h .fr{font-family:Consolas,"Cascadia Mono",monospace;font-size:var(--fs-11);font-weight:400;color:var(--ink-3);letter-spacing:0;margin-left:8px}
+.scard .b{padding:17px;display:flex;flex-direction:column;gap:14px}
+.frow{display:flex;align-items:center;gap:12px}
+.frow .fl{width:150px;flex:none;color:var(--ink-2)}
+.frow .hint{color:var(--ink-3);font-size:var(--fs-12)}
+.sw{width:38px;height:20px;border-radius:10px;background:var(--line);position:relative;cursor:pointer;flex:none;transition:background .2s}
+.sw:after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.12);transition:left .2s}
+.sw.on{background:var(--moss-500)}
+.sw.on:after{left:20px}
+.tags{display:flex;gap:6px;flex-wrap:wrap}
+.mtag{font-size:var(--fs-12);color:var(--ink-2);background:var(--panel-2);border:1px solid var(--line);border-radius:var(--r-pill);padding:3px 11px}
+.mtag .x{margin-left:6px;cursor:pointer;color:var(--ink-3)}
+.mtag .x:hover{color:var(--dgr)}
+
+/* ---------- 状态栏 ---------- */
+.statusbar{height:28px;flex:none;display:flex;align-items:center;gap:18px;padding:0 18px;border-top:1px solid var(--line);background:var(--panel);color:var(--ink-3);font-size:var(--fs-11)}
+.statusbar .r{margin-left:auto}
+
+/* ============================================================
+   素笺动效层 v1.0 —— 「纸的运动语言」
+   总纲：轻 · 稳 · 无声（位移 ≤6px · 无 overshoot · 离场=翻过去）
+   缓动家族：--ease-out(cubic-bezier(0.16,1,0.3,1)) · --ease-in(加速离场)
+              · --ease-io(屏内状态移动) · 禁 linear / 禁 bounce
+   焦点纪律：任意时刻最多一个动效焦点（S7 墨晕=全稿唯一高光）
+   ============================================================ */
+:root{
+  --ease-out:cubic-bezier(0.16,1,0.3,1);
+  --ease-in:cubic-bezier(0.55,0,1,0.45);
+  --ease-io:cubic-bezier(0.65,0,0.35,1);
+  --dur-micro:90ms; --dur-quick:200ms; --dur-view:260ms; --dur-page:320ms;
+}
+
+/* S1 首屏：纸页轻落（顶栏→侧栏→主区 80ms 递进） */
+@keyframes paper-drop{from{opacity:0;transform:translateY(-8px)}to{opacity:1;transform:none}}
+.topbar{animation:paper-drop var(--dur-page) var(--ease-out) both}
+.sidebar{animation:paper-drop var(--dur-page) var(--ease-out) 80ms both}
+.view.on{animation:paper-drop var(--dur-view) var(--ease-out) 120ms both}
+
+/* S2 视图切换：翻页式两拍（旧页加速离开 → 新页轻落） */
+.view.leaving{animation:paper-leave 180ms var(--ease-in) both}
+@keyframes paper-leave{from{opacity:1}to{opacity:0}}
+
+/* S3+S4 检索结果：逐行落纸 + 墨点晕开（交错 24ms，总封顶 400ms） */
+.rt tbody tr{animation:row-drop 240ms var(--ease-out) both}
+@keyframes row-drop{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+.rt tbody tr:nth-child(1){animation-delay:60ms}
+.rt tbody tr:nth-child(2){animation-delay:84ms}
+.rt tbody tr:nth-child(3){animation-delay:108ms}
+.rt tbody tr:nth-child(4){animation-delay:132ms}
+.rt tbody tr:nth-child(5){animation-delay:156ms}
+.rt tbody tr:nth-child(6){animation-delay:180ms}
+.rt tbody tr:nth-child(7){animation-delay:204ms}
+.rt tbody tr:nth-child(8){animation-delay:228ms}
+.rt tbody tr:nth-child(n+9){animation-delay:252ms}
+.mark-ink,.fcell mark{display:inline-block;animation:ink-bloom 200ms var(--ease-out) both}
+.rt tbody tr:nth-child(1) mark{animation-delay:110ms}
+.rt tbody tr:nth-child(2) mark{animation-delay:134ms}
+.rt tbody tr:nth-child(3) mark{animation-delay:158ms}
+.rt tbody tr:nth-child(4) mark{animation-delay:182ms}
+.rt tbody tr:nth-child(n+5) mark{animation-delay:206ms}
+@keyframes ink-bloom{from{opacity:0;transform:scale(.6)}to{opacity:1;transform:scale(1)}}
+
+/* S5 详情面板：纸签抽出（跟随结果表尾，X 轴抽出感） */
+.detail{animation:paper-slide 260ms var(--ease-out) 320ms both}
+@keyframes paper-slide{from{opacity:0;transform:translateX(10px)}to{opacity:1;transform:none}}
+
+/* S6 版本轨迹圆点链：交错点亮 */
+.vdot{animation:dot-pop 160ms var(--ease-out) both}
+.vdot:nth-of-type(1){animation-delay:380ms}.vdot:nth-of-type(3){animation-delay:410ms}
+.vdot:nth-of-type(5){animation-delay:440ms}.vdot:nth-of-type(7){animation-delay:470ms}
+.vdot:nth-of-type(9){animation-delay:500ms}.vdot:nth-of-type(11){animation-delay:530ms}
+.vdot:nth-of-type(13){animation-delay:560ms}.vdot:last-of-type{animation-delay:590ms}
+@keyframes dot-pop{from{opacity:0;transform:scale(.4)}to{opacity:1;transform:scale(1)}}
+
+/* S7 时间线墨晕节点（全稿唯一高光）+ S7b 条目卡片浮起 */
+.tdot{animation:ink-spot 280ms var(--ease-out) both}
+.titem.latest .tdot{animation:ink-spot-glow 700ms var(--ease-out) 150ms both}
+@keyframes ink-spot{from{opacity:0;transform:scale(.4)}to{opacity:1;transform:scale(1)}}
+@keyframes ink-spot-glow{0%{opacity:0;transform:scale(.4)}55%{opacity:1;transform:scale(1.18)}100%{opacity:1;transform:scale(1)}}
+.titem .tcard{animation:card-rise 260ms var(--ease-out) both}
+.titem:nth-child(1) .tcard{animation-delay:220ms}
+.titem:nth-child(2) .tcard{animation-delay:260ms}
+.titem:nth-child(3) .tcard{animation-delay:300ms}
+@keyframes card-rise{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+
+/* S8 按钮按压：纸面微陷（active 下压 96%，90ms 回弹） */
+.btn:active,.ab:active,.task-pill:active,.mini:active{transform:scale(.96);transition:transform var(--dur-micro) var(--ease-out)}
+.btn,.ab,.task-pill,.mini{will-change:auto}
+
+/* S9 排序箭头：墨迹翻面 */
+.rt th .arr{display:inline-block;transition:transform 150ms var(--ease-out)}
+.rt th.sorting .arr{transform:rotateX(90deg)}
+.rt th.sorting .arr{transition:transform 75ms var(--ease-in)}
+.rt th.sorted .arr{transform:rotateX(0)}
+
+/* S10 开关拨杆：纸扣滑移（对齐既有 transition，收紧曲线） */
+.sw{transition:background var(--dur-quick) var(--ease-out)}
+.sw:after{transition:left 200ms var(--ease-out),transform var(--dur-micro) var(--ease-out)}
+.sw:active:after{transform:scale(.9)}
+
+/* S11 统计大数：数字滚动（JS 驱动 rAF） */
+.stat .v{font-variant-numeric:tabular-nums}
+
+/* S12 任务进度：苔藓缓涨（已有 width 内联样式，transition 接管增量） */
+.pfill{transition:width 300ms var(--ease-io)}
+
+/* 尊重系统减少动态效果：位移与缩放全换直接呈现 */
+@media (prefers-reduced-motion:reduce){
+  *{animation-duration:0.01ms!important;animation-iteration-count:1!important;transition-duration:0.01ms!important}
+}
+
+
+/* ---------- 响应式：1280 级窄屏 ---------- */
+@media (max-width:1360px){
+  .search{width:420px}
+  .top-status{gap:12px}
+  .detail{width:278px}
+  .view{padding:20px 22px}
+  .tl{padding-left:26px}
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <header class="topbar" data-zid="topbar">
+    <div class="brand"><span class="seal" data-zid="z1bvn6go" title="文件管理系统 · 品牌印章"><svg width="32" height="32" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg"><defs><radialGradient id="sealG" cx="35%" cy="30%" r="75%"><stop offset="0" stop-color="#7a8d68"/><stop offset="1" stop-color="#47573c"/></radialGradient></defs><circle cx="20" cy="20" r="19" fill="url(#sealG)" stroke="#3d4c33" stroke-width="1"/><circle cx="20" cy="20" r="14.5" fill="none" stroke="#f7f4ee" stroke-width="1" opacity=".55" stroke-dasharray="2.5 2.5"/><path d="M12 15.5h16M20 15.5V26M16.5 20.5h7" stroke="#f7f4ee" stroke-width="2.2" stroke-linecap="round"/><circle cx="27.5" cy="26" r="1.8" fill="#e8d9a0"/></svg></span><h1>文件管理系统</h1><span class="proto">素笺 · 动效版</span></div>
+    <div class="search" data-zid="global-search">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4-4"/></svg>
+      <input value="报告 ext:pdf" placeholder="全盘搜索：报告 2024 ext:pdf（多关键词 / 通配符 / size: dm: 语法）">
+      <span class="perf">18ms</span>
+    </div>
+    <div class="top-status" data-zid="top-status">
+      <span><span class="pulse"></span>USN 监听中</span>
+      <span class="num">索引 9,872,431 项 · 内存 612MB</span>
+      <button class="task-pill" id="task-pill" data-zid="z1cyi7t6" title="前往任务中心">任务中心<span class="dot">2</span></button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar" data-zid="sidebar-nav">
+      <div class="nav-stack">
+        <div class="nav-item active" data-v="search"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4-4"/></svg><span class="nav-label">快速检索</span></div>
+        <div class="nav-item" data-v="browse"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7h6l2 2h10v10H3z"/></svg><span class="nav-label">目录浏览</span></div>
+        <div class="nav-item" data-v="versions"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg><span class="nav-label">版本管理</span></div>
+        <div class="nav-item" data-v="dedupe"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 4H6a2 2 0 0 0-2 2v10"/></svg><span class="nav-label">重复清理</span></div>
+        <div class="nav-item" data-v="tasks"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 17l5-5 4 4 8-8"/></svg><span class="nav-label">任务中心</span></div>
+        <div class="nav-item" data-v="settings"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.6-2-3.4-2.4 1a7 7 0 0 0-2-1.2L14 3h-4l-.4 2.6a7 7 0 0 0-2 1.2l-2.5-1-2 3.4 2 1.6A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.6 2 3.4 2.4-1a7 7 0 0 0 2 1.2L10 21h4l.4-2.6a7 7 0 0 0 2-1.2l2.5 1 2-3.4-2-1.6c.1-.4.1-.8.1-1.2z"/></svg><span class="nav-label">设置</span></div>
+      </div>
+      <div class="sidebar-bottom">
+        <div class="vol-panel" data-zid="volume-panel">
+          <div class="title">已索引卷</div>
+          <div class="vol-row"><span><b>C:</b> 系统</span><span class="chip ok">USN</span></div>
+          <div class="vol-row"><span><b>D:</b> 工作盘</span><span class="chip ok">USN</span></div>
+          <div class="vol-row"><span><b>E:</b> 资料盘</span><span class="chip warn">重建</span></div>
+        </div>
+        <button class="sidebar-toggle" id="sb-toggle" title="收起 / 展开菜单">«</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <!-- 快速检索（终稿：补详情面板） -->
+      <section class="view on" id="v-search" data-zid="view-search">
+        <div class="view-head"><h2>快速检索</h2><span class="sub">内存索引 · 即输即搜 · 千万级 &lt;50ms/键</span></div>
+        <div class="search-wrap">
+          <div class="search-col">
+            <div class="filter-row" data-zid="filter-bar">
+              <select class="fsel"><option selected>全部类型</option><option>docx</option><option>pdf</option></select>
+              <select class="fsel"><option selected>修改时间</option><option>今天</option><option>本周</option></select>
+              <select class="fsel"><option selected>大小</option><option>&gt;100MB</option><option>&lt;1MB</option></select>
+              <label class="fchk"><input type="checkbox" checked>拼音首字母</label>
+              <span class="hits">命中 <b>128,442</b> 项 · 显示前 200</span>
+            </div>
+            <div class="tbl-scroll">
+            <table class="rt" data-zid="result-table" id="rt">
+              <thead><tr><th style="min-width:26%">文件名</th><th>路径</th><th style="min-width:86px">大小</th><th style="min-width:132px">修改时间</th><th style="min-width:96px">来源</th><th style="min-width:150px" data-zid="ztvs29">版本组</th></tr></thead>
+              <tbody>
+                <tr class="sel"><td><div class="fcell"><span class="nm">2025年产品规划<mark>报告</mark>.docx</span></div></td>
+                  <td style="color:var(--ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:300px">D:\工作\产品\2025年产品规划报告.docx</td><td class="num">4.2 MB</td><td class="num">2025-06-20 14:32</td>
+                  <td><span class="src wx">微信接收</span></td><td><span class="vlink">◷ 产品规划报告 · 8 版</span></td></tr>
+                <tr><td><div class="fcell"><span class="nm">产品规划<mark>报告</mark>-v3(1).docx</span></div></td>
+                  <td style="color:var(--ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:300px">C:\Users\me\Documents\WeChat Files\...\2025-06</td><td class="num">3.9 MB</td><td class="num">2025-06-18 09:15</td>
+                  <td><span class="src wx">微信接收</span></td><td><span class="vlink">◷ 产品规划报告 · 8 版</span></td></tr>
+                <tr><td><div class="fcell"><span class="nm">市场分析<mark>报告</mark>-final.pdf</span></div></td>
+                  <td style="color:var(--ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:300px">D:\工作\市场\市场分析报告-final.pdf</td><td class="num">12.6 MB</td><td class="num">2025-05-30 17:48</td>
+                  <td><span class="src lo">本机</span></td><td style="color:var(--ink-3)">—</td></tr>
+                <tr><td><div class="fcell"><span class="nm">测试<mark>报告</mark>-2025Q2.html</span></div></td>
+                  <td style="color:var(--ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:300px">D:\工作\测试\测试报告-2025Q2.html</td><td class="num">1.1 MB</td><td class="num">2025-06-01 10:02</td>
+                  <td><span class="src dd">钉钉接收</span></td><td><span class="vlink">◷ 测试报告 · 2 版</span></td></tr>
+              </tbody>
+            </table>
+            </div>
+            <div class="foot-note">结果列表为虚拟滚动示意 · 点击行查看右侧详情 · 拼音 / 通配符 / size: dm: 语法均可用</div>
+          </div>
+          <aside class="detail" data-zid="detail-panel">
+            <div class="dh">
+              <div class="nm">2025年产品规划报告.docx</div>
+              <div class="src-row"><span class="src wx">微信接收</span><span class="src cp" style="color:var(--ink-2);background:var(--panel-2);border:1px solid var(--line)">v8 · 最新版</span></div>
+            </div>
+            <div class="preview" data-zid="detail-preview">
+              <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
+              <span class="fmt">DOCX · 4.2 MB · 预览加载中…</span>
+            </div>
+            <div class="d-rows">
+              <div class="d-row"><span class="k">路径</span><span class="v" title="D:\工作\产品\2025年产品规划报告.docx">D:\工作\产品\</span></div>
+              <div class="d-row"><span class="k">修改时间</span><span class="v num">2025-06-20 14:32</span></div>
+              <div class="d-row"><span class="k">创建时间</span><span class="v num">2025-04-12 10:20</span></div>
+              <div class="d-row"><span class="k">FRN</span><span class="v mono">0x0000000c·4a21f8</span></div>
+              <div class="d-row"><span class="k">哈希</span><span class="v mono">BLAKE3 d902…4f</span></div>
+              <div class="d-row"><span class="k">硬链接</span><span class="v num">2 个路径</span></div>
+            </div>
+            <div class="mini-ver">
+              <div class="t">版本轨迹（8 版）</div>
+              <div class="vdots">
+                <span class="vdot fill" title="v1 · 04-12"></span><span class="ln"></span>
+                <span class="vdot fill" title="v2 · 04-28"></span><span class="ln"></span>
+                <span class="vdot fill" title="v3 · 05-16"></span><span class="ln"></span>
+                <span class="vdot fill" title="v4 · 05-30"></span><span class="ln"></span>
+                <span class="vdot fill" title="v5 · 06-09"></span><span class="ln"></span>
+                <span class="vdot fill" title="v6 · 06-15"></span><span class="ln"></span>
+                <span class="vdot fill" title="v7 · 06-18"></span><span class="ln"></span>
+                <span class="vdot cur" title="v8 · 06-20（当前）"></span>
+              </div>
+            </div>
+            <div class="d-acts">
+              <button class="btn">打开</button><button class="btn">所在目录</button><button class="btn">版本时间线</button>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- 目录浏览 -->
+      <section class="view" id="v-browse" data-zid="view-browse">
+        <div class="view-head"><h2>目录浏览</h2><span class="sub">索引直出 · 不走文件系统 API · 响应 &lt;100ms</span></div>
+        <div class="browse">
+          <div class="tree" data-zid="dir-tree">
+            <details open><summary class="trow2"><span class="tw"></span><span class="lb"><b>D:\ 工作盘</b></span></summary>
+              <details open><summary class="trow2 d2"><span class="tw"></span><span class="lb">工作</span></summary>
+                <div class="trow2 d3 leaf on"><span class="tw"></span><span class="lb">产品</span></div>
+                <div class="trow2 d3 leaf"><span class="tw"></span><span class="lb">市场</span></div>
+                <div class="trow2 d3 leaf"><span class="tw"></span><span class="lb">测试</span></div>
+              </details>
+              <details><summary class="trow2 d2"><span class="tw"></span><span class="lb">VM</span></summary></details>
+            </details>
+            <details open><summary class="trow2"><span class="tw"></span><span class="lb"><b>C:\ 系统</b></span></summary>
+              <details><summary class="trow2 d2"><span class="tw"></span><span class="lb">Users</span></summary></details>
+              <div class="trow2 d2 leaf off"><span class="tw"></span><span class="lb">Windows（已排除）</span></div>
+            </details>
+            <details open><summary class="trow2"><span class="tw"></span><span class="lb"><b>E:\ 资料盘</b></span></summary>
+              <details><summary class="trow2 d2"><span class="tw"></span><span class="lb" title="超长名称示例">2025年度重点项目资料归档与历史版本留存目录（超长名称示例-验证省略号截断效果）</span></summary></details>
+            </details>
+          </div>
+          <div class="bmain">
+            <div class="crumbrow" data-zid="breadcrumb">
+              <div class="crumb"><span class="seg">D:\</span><span>/</span><span class="seg">工作</span><span>/</span><span class="cur">产品</span></div>
+              <div class="cops"><input class="mini" placeholder="粘贴路径回车打开"><button class="btn">复制路径</button></div>
+            </div>
+            <table class="rt" id="bt" data-zid="browse-table">
+              <thead><tr><th class="sortable" data-k="name" data-zid="zpf4lxh">名称<span class="arr">↕</span></th><th class="sortable" data-k="size">大小<span class="arr">↕</span></th><th class="sortable" data-k="count">包含项<span class="arr">↕</span></th><th class="sortable" data-k="time">修改时间<span class="arr">↕</span></th></tr></thead>
+              <tbody>
+                <tr><td><div class="fcell"><span class="nm">市场</span></div></td><td data-size="">—</td><td class="num" data-count="892">892</td><td class="num" data-time="2025-05-30 17:48">2025-05-30 17:48</td></tr>
+                <tr><td><div class="fcell"><span class="nm">测试</span></div></td><td data-size="">—</td><td class="num" data-count="2310">2,310</td><td class="num" data-time="2025-06-01 10:02">2025-06-01 10:02</td></tr>
+                <tr><td><div class="fcell"><span class="nm">2025年产品规划报告.docx</span></div></td><td class="num" data-size="4.2 MB">4.2 MB</td><td data-count="">—</td><td class="num" data-time="2025-06-20 14:32">2025-06-20 14:32</td></tr>
+                <tr><td><div class="fcell"><span class="nm">部门预算表.xlsx</span></div></td><td class="num" data-size="820 KB">820 KB</td><td data-count="">—</td><td class="num" data-time="2025-02-14 11:05">2025-02-14 11:05</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 版本管理（点睛视图） -->
+      <section class="view" id="v-versions" data-zid="view-versions">
+        <div class="view-head"><h2>版本管理</h2><span class="sub">归一化名聚类 · 哈希分级确认 · 聊天接收自动入组</span></div>
+        <div class="ver">
+          <div class="glist" data-zid="group-list">
+            <div class="gcard on"><div class="gname">产品规划报告</div><div class="gmeta">8 个版本 · 最新 06-20</div><span class="src wx">含微信 4 版</span></div>
+            <div class="gcard"><div class="gname">市场分析报告</div><div class="gmeta">5 个版本 · 最新 05-30</div><span class="src wx">含微信 3 版</span></div>
+            <div class="gcard"><div class="gname">部门预算表</div><div class="gmeta">2 个版本 · 最新 02-14</div><span class="src lo">本机</span></div>
+          </div>
+          <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:11px;overflow:auto">
+            <div class="vhead" data-zid="version-timeline"><h3>产品规划报告 · 版本时间线</h3><span class="src wx">微信接收自动聚类</span><span class="sp"></span><button class="btn">↕ 按时间</button><button class="btn pri" id="diff-btn" disabled>对比所选（0）</button></div>
+            <div class="vsub">聚类零额外磁盘占用 · 新副本落地 5 秒内自动入组 · 橙=硬链接零拷贝入库 / 灰=复制入库</div>
+            <div class="tl">
+              <div class="titem"><span class="tdot"></span>
+                <div class="thead"><input type="checkbox" class="tchk"><span class="ttime">2025-04-12 10:20</span><span class="vtag">v1</span><span class="badge hl">硬链接</span><span class="hash">BLAKE3 8af3…c2</span></div>
+                <div class="tcard"><div class="tpath">微信接收目录\2025-04\产品规划报告.docx</div>
+                  <div class="trow"><span>2.1 MB</span><span>来源：微信 · 张三</span><span class="acts"><button class="ab">定位</button><button class="ab">打开</button><button class="ab warn" disabled>恢复此版</button></span></div></div>
+              </div>
+              <div class="titem"><span class="tdot"></span>
+                <div class="thead"><input type="checkbox" class="tchk"><span class="ttime">2025-06-18 09:15</span><span class="vtag">v7</span><span class="badge hl">硬链接</span><span class="hash">BLAKE3 c47d…9a</span></div>
+                <div class="tcard"><div class="tpath">微信接收目录\2025-06\产品规划报告-v3(1).docx</div>
+                  <div class="trow"><span>3.9 MB</span><span>来源：微信 · 张三</span><span class="acts"><button class="ab">定位</button><button class="ab">打开</button><button class="ab warn">恢复此版</button></span></div></div>
+              </div>
+              <div class="titem latest"><span class="tdot"></span>
+                <div class="thead"><input type="checkbox" class="tchk"><span class="ttime">2025-06-20 14:32</span><span class="vtag">v8</span><span class="badge latest">最新版</span><span class="badge cur">当前路径</span><span class="badge cp">复制</span><span class="hash">BLAKE3 d902…4f</span></div>
+                <div class="tcard"><div class="tpath">D:\工作\产品\2025年产品规划报告.docx</div>
+                  <div class="trow"><span>4.2 MB</span><span>来源：本机编辑</span><span class="acts"><button class="ab">定位</button><button class="ab">打开</button><button class="ab warn" disabled>恢复此版</button></span></div></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 重复清理 -->
+      <section class="view" id="v-dedupe" data-zid="view-dedupe">
+        <div class="view-head"><h2>重复清理</h2><span class="sub">同内容副本 · 硬链接化 · 仅同卷 NTFS</span></div>
+        <div class="stats" data-zid="dedupe-stats">
+          <div class="stat"><div class="lb">重复副本组</div><div class="v">1,284</div></div>
+          <div class="stat"><div class="lb">可释放空间</div><div class="v t">23.6 GB</div></div>
+          <div class="stat"><div class="lb">已完成链接化</div><div class="v g">962 组</div></div>
+        </div>
+        <div class="notice"><b>安全流程</b><span>先 CreateHardLink 建链 → 确认成功后再删除原路径；任一步中断都不会丢数据。检测到原地写入自动解链并告警。</span></div>
+        <table class="rt" data-zid="dedupe-table">
+          <thead><tr><th>内容指纹</th><th style="width:86px">副本数</th><th style="width:106px">浪费空间</th><th style="width:110px">操作</th></tr></thead>
+          <tbody>
+            <tr><td style="color:var(--ink-3);font-family:Consolas,monospace;font-size:11px">BLAKE3 8af3…c2 · 产品规划报告.docx 系</td><td class="num">5</td><td class="num t" style="color:var(--moss-600)">15.7 MB</td><td><button class="btn">链接化</button></td></tr>
+            <tr><td style="color:var(--ink-3);font-family:Consolas,monospace;font-size:11px">BLAKE3 e21b…88 · 部门预算表.xlsx 系</td><td class="num">3</td><td class="num" style="color:var(--moss-600)">1.6 MB</td><td><button class="btn">链接化</button></td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- 任务中心 -->
+      <section class="view" id="v-tasks" data-zid="view-tasks">
+        <div class="view-head"><h2>任务中心</h2><span class="sub">耗时操作后台化 · 可暂停可取消 · 取消不留半成品</span></div>
+        <div style="display:flex;flex-direction:column;gap:12px" data-zid="task-list">
+          <div class="tcard2"><div class="thead2"><span class="nm">全量索引 · E:\ 资料盘</span><span class="src dd">进行中</span><span class="dt">队列 1,204,338 · 已扫 812,004</span><span class="op"><button class="ab warn">暂停</button><button class="ab dgr">取消</button></span></div>
+            <div class="prog"><div class="pfill" style="width:67%"></div></div><div class="plabel">67% · 预计剩余 42s</div></div>
+          <div class="tcard2"><div class="thead2"><span class="nm">快速哈希 · 版本聚类</span><span class="src wx">进行中</span><span class="dt">队列 12,044 · 已完成 3,366</span><span class="op"><button class="ab warn">暂停</button><button class="ab dgr">取消</button></span></div>
+            <div class="prog"><div class="pfill" style="width:28%"></div></div><div class="plabel">28%</div></div>
+          <div class="tcard2"><div class="thead2"><span class="nm">昨日增量回放 · D:</span><span class="src lo">已完成</span><span class="dt">游标 0x1A2B…F3 · 补齐 142 条 · 4.1s</span></div>
+            <div class="prog"><div class="pfill done" style="width:100%"></div></div><div class="plabel">100%</div></div>
+        </div>
+      </section>
+
+      <!-- 设置 -->
+      <section class="view" id="v-settings" data-zid="view-settings">
+        <div class="view-head"><h2>设置</h2><span class="sub">索引 · 检索 · 版本库</span></div>
+        <div class="sets">
+          <div class="scard"><div class="h" data-zid="zyfwo2g">索引与监控<span class="fr">FR-01 / 03 / 16</span></div><div class="b">
+            <div class="frow"><span class="fl">关闭时最小化到托盘</span><div class="sw on"></div><span class="hint">保持 USN 游标连续，避免重启补扫</span></div>
+            <div class="frow"><span class="fl">排除目录</span><div class="tags"><span class="mtag">C:\Windows<span class="x">×</span></span><span class="mtag">$RECYCLE.BIN<span class="x">×</span></span><span class="mtag">*.tmp<span class="x">×</span></span></div></div>
+          </div></div>
+          <div class="scard"><div class="h">检索<span class="fr">FR-02</span></div><div class="b">
+            <div class="frow"><span class="fl">拼音首字母检索</span><div class="sw on"></div><span class="hint">开启后内存 +400MB（千万级）</span></div>
+            <div class="frow"><span class="fl">结果排序默认</span><select class="fsel"><option selected>相关度</option><option>修改时间</option></select></div>
+          </div></div>
+          <div class="scard"><div class="h">版本库<span class="fr">FR-06 / 07</span></div><div class="b">
+            <div class="frow"><span class="fl">快照库位置</span><input class="mini" style="width:300px" value="D:\FileManagerStore\blobs"><button class="btn">更改</button></div>
+            <div class="frow"><span class="fl">受管目录</span><div class="tags"><span class="mtag">微信接收目录（默认）</span><span class="mtag">D:\工作\产品<span class="x">×</span></span></div></div>
+          </div></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <footer class="statusbar" data-zid="statusbar">
+    <span>D:\ 工作盘 · 索引实时</span>
+    <span class="num">上次全量扫描 2025-06-01 02:00 · 71s</span>
+    <span class="r">检索 P99 18ms · 素笺动效版 · 12 镜产品动效（交互为演示）</span>
+  </footer>
+</div>
+
+<script>
+// ---------- 动效版 JS：翻页式视图切换 + 12 镜交互驱动 ----------
+const nav=document.querySelectorAll('.nav-item'),views=document.querySelectorAll('.view');
+let switching=false;
+function switchView(id){
+  if(switching)return;
+  const cur=document.querySelector('.view.on'),next=document.getElementById('v-'+id);
+  if(cur===next)return;
+  if(cur){ // S2 两拍：旧页加速离开(180ms easeIn) → 新页轻落(CSS)
+    switching=true;
+    cur.classList.add('leaving');
+    setTimeout(()=>{
+      cur.classList.remove('on','leaving');
+      next.classList.add('on');
+      retrigger(next);
+      switching=false;
+    },180);
+  }else{next.classList.add('on');retrigger(next);}
+  nav.forEach(x=>x.classList.toggle('active',x.dataset.v===id));
+}
+// 重触发入场交错动画（reflow 强制重放）
+function retrigger(scope){
+  scope.querySelectorAll('.rt tbody tr,.titem .tcard,.vdot,.detail,.tdot').forEach(el=>{
+    el.style.animation='none';void el.offsetWidth;el.style.animation='';
+  });
+}
+nav.forEach(n=>n.addEventListener('click',()=>switchView(n.dataset.v)));
+const sb=document.getElementById('sidebar'),tg=document.getElementById('sb-toggle');
+tg.addEventListener('click',()=>{const c=sb.classList.toggle('collapsed');tg.textContent=c?'»':'«';});
+let picked=0;const db=document.getElementById('diff-btn');
+document.querySelectorAll('.tchk').forEach(c=>c.addEventListener('change',()=>{
+  picked+=c.checked?1:-1;db.textContent='对比所选（'+picked+'）';db.disabled=picked<2;
+}));
+// 检索结果行选中 → 详情面板高亮（演示）
+document.querySelectorAll('#rt tbody tr').forEach(tr=>tr.addEventListener('click',()=>{
+  document.querySelectorAll('#rt tbody tr').forEach(x=>x.style.background='');
+  tr.style.background='var(--moss-50)';
+}));
+// 设置开关可点（S10 拨杆曲线由 CSS 层接管）
+document.querySelectorAll('.sw').forEach(s=>s.addEventListener('click',()=>s.classList.toggle('on')));
+// 顶栏任务胶囊 → 跳转任务中心视图
+document.getElementById('task-pill').addEventListener('click',()=>{
+  document.querySelector('.nav-item[data-v="tasks"]').click();
+});
+// 目录浏览表头排序 + S9 墨迹翻面：箭头下翻 75ms → 换字符 → 回翻
+const bt=document.getElementById('bt');
+const parseSize=s=>{if(!s)return null;const m=String(s).match(/^([\d.]+)\s*(KB|MB|GB|B)?$/i);if(!m)return null;const u={b:1,kb:1024,mb:1048576,gb:1073741824};return parseFloat(m[1])*(u[(m[2]||'b').toLowerCase()]||1);};
+bt.querySelectorAll('th.sortable').forEach(th=>th.addEventListener('click',()=>{
+  const k=th.dataset.k,cur=th.classList.contains('asc')?'asc':th.classList.contains('desc')?'desc':null;
+  const arr=th.querySelector('.arr');
+  arr.style.transform='rotateX(90deg)';
+  setTimeout(()=>{
+    bt.querySelectorAll('th.sortable').forEach(x=>{x.classList.remove('asc','desc');x.querySelector('.arr').textContent='↕';});
+    if(cur==='asc'){th.classList.add('desc');arr.textContent='↓';}
+    else if(cur==='desc'){/* 取消排序，箭头已复位 ↕ */}
+    else{th.classList.add('asc');arr.textContent='↑';}
+    arr.style.transform='rotateX(0)';
+    setTimeout(()=>{arr.style.transform='';},160);
+    const dir=th.classList.contains('asc')?1:-1,tbody=bt.querySelector('tbody'),rows=[...tbody.rows];
+    const val=r=>{const td=r.cells[{name:0,size:1,count:2,time:3}[k]];
+      if(k==='name')return td.querySelector('.nm').textContent;
+      if(k==='time')return td.dataset.time||'';
+      if(k==='size')return parseSize(td.dataset.size);
+      return td.dataset.count?+td.dataset.count:null;};
+    rows.sort((a,b)=>{const va=val(a),vb=val(b);
+      if(va==null&&vb==null)return 0;if(va==null)return 1;if(vb==null)return -1;
+      return (typeof va==='string'?va.localeCompare(vb,'zh-CN'):va-vb)*dir;});
+    rows.forEach(r=>tbody.appendChild(r));
+  },75);
+}));
+// S11 数字滚动：rAF + 指数缓出（对齐 expoOut），首次进入去重视图触发
+function rollNum(el,to,dur,suffix){
+  suffix=suffix||'';
+  const t0=performance.now();
+  const isFloat=String(to).includes('.');
+  const step=t=>{const p=Math.min((t-t0)/dur,1),e=1-Math.pow(2,-10*p);
+    el.textContent=(isFloat?(to*e).toFixed(1):Math.round(to*e).toLocaleString('zh-CN'))+suffix;};
+  requestAnimationFrame(function loop(t){step(t);if((t-t0)/dur<1)requestAnimationFrame(loop);});
+}
+const dedupeDemo={done:false};
+document.querySelector('.nav-item[data-v="dedupe"]').addEventListener('click',()=>{
+  if(dedupeDemo.done)return;dedupeDemo.done=true;
+  const vs=document.querySelectorAll('#v-dedupe .stat .v');
+  if(vs.length>=3){rollNum(vs[0],1284,600);rollNum(vs[1],23.6,600,' GB');rollNum(vs[2],962,600,' 组');}
+});
+// S12 进度条演示：进入任务视图后第一根进度条 300ms 推进一档
+const taskDemo={done:false};
+document.querySelector('.nav-item[data-v="tasks"]').addEventListener('click',()=>{
+  if(taskDemo.done)return;taskDemo.done=true;
+  setTimeout(()=>{const f=document.querySelector('#v-tasks .pfill');if(f)f.style.width='78%';},600);
+});
+// 首屏入场节奏对齐
+document.addEventListener('DOMContentLoaded',()=>retrigger(document.querySelector('.view.on')||document.body));
+</script>
+</body>
+</html>

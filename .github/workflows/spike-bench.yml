@@ -1,0 +1,33 @@
+name: spike-bench
+on:
+  workflow_dispatch:
+
+jobs:
+  bench:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build (release)
+        run: cargo build --release
+        working-directory: core
+
+      - name: Selftest (逻辑校验)
+        run: target\release\spike-usn.exe --selftest
+        working-directory: core
+
+      - name: Probe (洁净房 USN 可用性)
+        run: target\release\spike-usn.exe --probe
+        working-directory: core
+
+      - name: Bench 全量枚举 C:\ + 检索基准
+        run: target\release\spike-usn.exe C:\ | Tee-Object -FilePath bench-output.txt
+        working-directory: core
+
+      - name: Upload bench log
+        uses: actions/upload-artifact@v4
+        with:
+          name: spike-bench-log
+          path: bench-output.txt

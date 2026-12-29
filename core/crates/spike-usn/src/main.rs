@@ -1,0 +1,728 @@
+// T2 spike：FSCTL_ENUM_USN_DATA 枚举 MFT → 内存索引 → 命令行检索
+// 用法：spike-usn <卷根如 D:\> [-i]
+//   无 -i：建库 + 内置基准检索后退出；-i：建库后进入检索 REPL
+
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::io::{self, Write};
+use std::time::Instant;
+
+// ---------- Win32 FFI（kernel32 裸声明，spike 阶段不引 windows crate） ----------
+type HANDLE = *mut core::ffi::c_void;
+type DWORD = u32;
+type BOOL = i32;
+const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
+const GENERIC_READ: DWORD = 0x8000_0000;
+const FILE_SHARE_READ: DWORD = 1;
+const FILE_SHARE_WRITE: DWORD = 2;
+const FILE_SHARE_DELETE: DWORD = 4;
+const OPEN_EXISTING: DWORD = 3;
+const FILE_FLAG_BACKUP_SEMANTICS: DWORD = 0x0200_0000;
+
+// 输出流 = USN_RECORD_V2 数组：RecordLength(4) Major(2) Minor(2) FRN(8) ParentFRN(8) Usn(8)
+// TimeStamp(8) Reason(4) SourceInfo(4) SecurityId(4) FileAttributes(4) FileNameLength(2) FileNameOffset(2) = 60 字节头
+const REC_HEADER: usize = 60;
+const ATTR_DIR: u32 = 0x0000_0010;
+// CTL_CODE(0x09 /*FILE_DEVICE_FILE_SYSTEM*/, 44 /*ENUM_USN_DATA*/, METHOD_BUFFERED, FILE_ANY_ACCESS)
+const FSCTL_ENUM_USN_DATA: DWORD = 0x0009_00b0;
+// CTL_CODE(0x09, 36 /*QUERY_USN_JOURNAL*/, METHOD_BUFFERED, FILE_ANY_ACCESS) —— 无需管理员
+const FSCTL_QUERY_USN_JOURNAL: DWORD = 0x0009_0090;
+// CTL_CODE(0x09, 38 /*CREATE_USN_JOURNAL*/, METHOD_BUFFERED, FILE_ANY_ACCESS) —— 需要管理员
+const FSCTL_CREATE_USN_JOURNAL: DWORD = 0x0009_0098;
+
+#[repr(C)]
+struct MftEnumDataV0 {
+    StartFileReferenceNumber: u64,
+    Major: DWORD,
+    Minor: DWORD,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateFileW(
+        lpfilename: *const u16,
+        dwdesiredaccess: DWORD,
+        dwsharemode: DWORD,
+        lpsecurityattributes: *mut core::ffi::c_void,
+        dwcreationdisposition: DWORD,
+        dwflagsandattributes: DWORD,
+        htemplatefile: HANDLE,
+    ) -> HANDLE;
+    fn DeviceIoControl(
+        hdevice: HANDLE,
+        dwiocontrolcode: DWORD,
+        lpinbuffer: *mut core::ffi::c_void,
+        ninbuffersize: DWORD,
+        lpoutbuffer: *mut core::ffi::c_void,
+        noutbuffersize: DWORD,
+        lpbytesreturned: *mut DWORD,
+        loverlapped: *mut core::ffi::c_void,
+    ) -> BOOL;
+    fn CloseHandle(hobject: HANDLE) -> BOOL;
+    fn GetLastError() -> DWORD;
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn open_volume(root: &str) -> HANDLE {
+    let path = to_wide(&format!("\\\\.\\{}", root.trim_end_matches('\\')));
+    let h = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        let err = unsafe { GetLastError() };
+        if err == 5 {
+            eprintln!("错误：拒绝访问（错误码 5）——枚举 MFT 需要管理员权限运行。");
+        } else {
+            eprintln!("错误：打开卷失败（错误码 {err}）");
+        }
+        std::process::exit(2);
+    }
+    h
+}
+
+/// 紧凑文件记录（千万级预算：每条 40 字节）
+#[derive(Clone)]
+struct Entry {
+    frn: u64,
+    parent: u64,
+    name_off: u32,
+    name_len: u16,
+    is_dir: bool,
+    size: u64,
+}
+
+/// 内存索引：名字 arena + 记录表 + FRN 映射
+struct Index {
+    names: Vec<u8>,
+    entries: Vec<Entry>,
+    by_frn: HashMap<u64, usize>,
+}
+
+impl Index {
+    fn new() -> Self {
+        Self {
+            names: Vec::with_capacity(64 << 20),
+            entries: Vec::with_capacity(1 << 20),
+            by_frn: HashMap::with_capacity(1 << 21),
+        }
+    }
+    fn add(&mut self, frn: u64, parent: u64, name: &[u16], is_dir: bool, size: u64) {
+        let off = self.names.len() as u32;
+        let bytes = String::from_utf16_lossy(name).into_bytes();
+        self.names.extend_from_slice(&bytes);
+        self.entries.push(Entry {
+            frn,
+            parent,
+            name_off: off,
+            name_len: (self.names.len() - off as usize) as u16,
+            is_dir,
+            size,
+        });
+        self.by_frn.insert(frn, self.entries.len() - 1);
+    }
+    fn name_of(&self, i: usize) -> &str {
+        let e = &self.entries[i];
+        std::str::from_utf8(&self.names[e.name_off as usize..(e.name_off + e.name_len as u32) as usize])
+            .unwrap_or("?")
+    }
+}
+
+/// journal 自检：QUERY err=1 = journal 不存在（ERROR_INVALID_FUNCTION 是文档化的缺失语义）
+/// 缺失时自动创建（需管理员）；失败给出 fsutil 手动命令
+unsafe fn ensure_journal(h: HANDLE, root: &str) {
+    let mut returned: DWORD = 0;
+    let mut qout = [0u8; 64];
+    let ok = DeviceIoControl(
+        h,
+        FSCTL_QUERY_USN_JOURNAL,
+        std::ptr::null_mut(),
+        0,
+        qout.as_mut_ptr() as *mut core::ffi::c_void,
+        64,
+        &mut returned,
+        std::ptr::null_mut(),
+    );
+    if ok != 0 {
+        let jid = u64::from_le_bytes(qout[..8].try_into().unwrap());
+        let next = u64::from_le_bytes(qout[8..16].try_into().unwrap());
+        println!("USN journal：已启用（id=0x{jid:x} next={next}）");
+        return;
+    }
+    let err = GetLastError();
+    if err != 1 {
+        println!("USN journal 查询失败（错误码 {err}）——继续尝试枚举。");
+        return;
+    }
+    println!("USN journal 不存在（err=1）——正在创建（128MB / 16MB）...");
+    #[repr(C)]
+    struct CreateUsnJournalData {
+        maximum_size: u64,
+        allocation_delta: u64,
+    }
+    let cud = CreateUsnJournalData {
+        maximum_size: 134_217_728,
+        allocation_delta: 16_777_216,
+    };
+    let ok = DeviceIoControl(
+        h,
+        FSCTL_CREATE_USN_JOURNAL,
+        &cud as *const CreateUsnJournalData as *mut core::ffi::c_void,
+        std::mem::size_of::<CreateUsnJournalData>() as DWORD,
+        std::ptr::null_mut(),
+        0,
+        &mut returned,
+        std::ptr::null_mut(),
+    );
+    if ok == 0 {
+        let e2 = GetLastError();
+        println!("创建失败（错误码 {e2}）——请以管理员运行本程序，或手动执行：");
+        println!("  fsutil usn createjournal m=134217728 a=16777216 {root}");
+        std::process::exit(3);
+    }
+    println!("USN journal 创建成功。");
+}
+
+/// 解析一页 USN_RECORD_V2 输出流（起始 8 字节为续传游标），返回新游标
+unsafe fn parse_v2_records(buf: &[u8], idx: &mut Index) -> u64 {
+    let mut p = 8usize;
+    while p + REC_HEADER <= buf.len() {
+        let rec_len = u32::from_le_bytes(buf[p..p + 4].try_into().unwrap()) as usize;
+        if rec_len == 0 || rec_len < REC_HEADER {
+            break;
+        }
+        let frn = u64::from_le_bytes(buf[p + 8..p + 16].try_into().unwrap());
+        let parent = u64::from_le_bytes(buf[p + 16..p + 24].try_into().unwrap());
+        let attrs = u32::from_le_bytes(buf[p + 52..p + 56].try_into().unwrap());
+        let name_bytes = u16::from_le_bytes(buf[p + 56..p + 58].try_into().unwrap()) as usize;
+        let name_off = u16::from_le_bytes(buf[p + 58..p + 60].try_into().unwrap()) as usize;
+        let end = p + name_off + name_bytes;
+        if name_bytes > 0 && end <= buf.len() {
+            let n_chars = name_bytes / 2;
+            let name = std::slice::from_raw_parts(
+                buf.as_ptr().add(p + name_off) as *const u16,
+                n_chars,
+            );
+            idx.add(
+                frn & 0x0000_FFFF_FFFF_FFFF,
+                parent,
+                name,
+                attrs & ATTR_DIR != 0,
+                0, // MFT 枚举不带 size，详情下沉 SQLite（架构决策）
+            );
+        }
+        p += rec_len;
+    }
+    u64::from_le_bytes(buf[..8].try_into().unwrap())
+}
+
+/// 全量枚举：FSCTL_ENUM_USN_DATA 直接读 MFT
+fn build_index(root: &str) -> (Index, f64) {
+    let h = open_volume(root);
+    unsafe { ensure_journal(h, root) };
+    let t0 = Instant::now();
+
+    let mut idx = Index::new();
+
+    let mut med = MftEnumDataV0 {
+        StartFileReferenceNumber: 0,
+        Major: 2,
+        Minor: 0,
+    };
+    const OUT_CAP: usize = 16 << 20; // 16MB 输出缓冲，减少 syscall 次数
+    let mut out = vec![0u8; OUT_CAP];
+    let mut returned: DWORD = 0;
+
+    unsafe {
+        loop {
+            let ok = DeviceIoControl(
+                h,
+                FSCTL_ENUM_USN_DATA,
+                &mut med as *mut _ as *mut core::ffi::c_void,
+                std::mem::size_of::<MftEnumDataV0>() as DWORD,
+                out.as_mut_ptr() as *mut core::ffi::c_void,
+                OUT_CAP as DWORD,
+                &mut returned,
+                std::ptr::null_mut(),
+            );
+            if ok == 0 {
+                if idx.entries.is_empty() {
+                    let err = GetLastError();
+                    eprintln!("错误：FSCTL_ENUM_USN_DATA 失败（错误码 {err}）");
+                }
+                break;
+            }
+            if returned <= 8 {
+                break; // 枚举完毕
+            }
+            med.StartFileReferenceNumber =
+                parse_v2_records(&out[..returned as usize], &mut idx);
+        }
+        CloseHandle(h);
+    }
+
+    let elapsed = t0.elapsed();
+    (idx, elapsed.as_secs_f64())
+}
+
+/// ASCII 不区分大小写的无分配子串匹配（非 ASCII 字节原样比较，中文安全）
+fn contains_ci(hay: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if hay.len() < needle_lower.len() {
+        return false;
+    }
+    'outer: for i in 0..=(hay.len() - needle_lower.len()) {
+        for (j, &n) in needle_lower.iter().enumerate() {
+            if hay[i + j].to_ascii_lowercase() != n {
+                continue 'outer;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// 并行子串检索（rayon 全量扫，热路径零分配）
+fn search(idx: &Index, query: &str) -> (Vec<usize>, f64) {
+    let ql: Vec<u8> = query.to_lowercase().into_bytes();
+    let t = Instant::now();
+    let mut hits: Vec<usize> = idx
+        .entries
+        .par_iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            let name = &idx.names[e.name_off as usize..(e.name_off + e.name_len as u32) as usize];
+            contains_ci(name, &ql)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    hits.truncate(200);
+    (hits, t.elapsed().as_secs_f64() * 1000.0)
+}
+
+fn fmt(n: usize) -> String {
+    n.to_string()
+        .as_bytes()
+        .rchunks(3)
+        .rev()
+        .map(|c| String::from_utf8_lossy(c).to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        eprintln!("用法：spike-usn <卷根> [-i]");
+        std::process::exit(1);
+    }
+    // --probe：无管理员自诊断。QUERY 应成功；ENUM 非管理员应得错误码 5（=控制码被系统识别）
+    if args.len() >= 2 && args[1] == "--probe" {
+        for root in ["C:\\", "D:\\"] {
+            let h = open_volume(root);
+            unsafe {
+                let mut returned: DWORD = 0;
+                let mut qout = [0u8; 64];
+                let ok = DeviceIoControl(
+                    h,
+                    FSCTL_QUERY_USN_JOURNAL,
+                    std::ptr::null_mut(),
+                    0,
+                    qout.as_mut_ptr() as *mut core::ffi::c_void,
+                    64,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                );
+                if ok != 0 {
+                    let jid = u64::from_le_bytes(qout[..8].try_into().unwrap());
+                    println!("{root} QUERY ok: journalId=0x{jid:x}");
+                } else {
+                    println!("{root} QUERY failed err={}", GetLastError());
+                }
+                let mut med = MftEnumDataV0 { StartFileReferenceNumber: 0, Major: 2, Minor: 0 };
+                let mut out = vec![0u8; 65536];
+                let ok = DeviceIoControl(
+                    h,
+                    FSCTL_ENUM_USN_DATA,
+                    &mut med as *mut _ as *mut core::ffi::c_void,
+                    std::mem::size_of::<MftEnumDataV0>() as DWORD,
+                    out.as_mut_ptr() as *mut core::ffi::c_void,
+                    out.len() as DWORD,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                );
+                println!(
+                    "{root} ENUM => {} (expect 5 without admin; 1 = bad FSCTL)",
+                    if ok != 0 { "OK".to_string() } else { format!("err={}", GetLastError()) }
+                );
+                CloseHandle(h);
+            }
+        }
+        return;
+    }
+
+    // --open：路径形态对照实验（定位 CreateFileW 句柄问题）
+    if args.len() >= 2 && args[1] == "--open" {
+        for form in ["\\\\.\\C:", "\\\\.\\C:\\", "\\\\.\\C"] {
+            let path = to_wide(form);
+            let h = unsafe {
+                CreateFileW(
+                    path.as_ptr(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null_mut(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS,
+                    std::ptr::null_mut(),
+                )
+            };
+            if h == INVALID_HANDLE_VALUE {
+                println!("{form} => open err={}", unsafe { GetLastError() });
+                continue;
+            }
+            unsafe {
+                let mut returned: DWORD = 0;
+                let mut qout = [0u8; 64];
+                let ok = DeviceIoControl(
+                    h,
+                    FSCTL_QUERY_USN_JOURNAL,
+                    std::ptr::null_mut(),
+                    0,
+                    qout.as_mut_ptr() as *mut core::ffi::c_void,
+                    64,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                );
+                println!(
+                    "{form} => open OK, QUERY {}",
+                    if ok != 0 { "OK".to_string() } else { format!("err={}", GetLastError()) }
+                );
+                CloseHandle(h);
+            }
+        }
+        return;
+    }
+
+    // --matrix：CreateFileW 参数矩阵实验（定位句柄参数问题）
+    if args.len() >= 2 && args[1] == "--matrix" {
+        let cases: [(&str, DWORD, DWORD, DWORD); 6] = [
+            ("flags=BACKUP", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_FLAG_BACKUP_SEMANTICS),
+            ("flags=0", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0),
+            ("flags=NOBUF", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0x2000_0000),
+            ("access=GENWR", 0x4000_0000, FILE_SHARE_READ | FILE_SHARE_WRITE, 0),
+            ("access=READ+DEL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0),
+            ("flags=SEQ_SCAN", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0x0000_0004),
+        ];
+        for (name, acc, shr, flg) in cases {
+            let path = to_wide("\\\\.\\D:");
+            let h = unsafe {
+                CreateFileW(path.as_ptr(), acc, shr, std::ptr::null_mut(), OPEN_EXISTING, flg, std::ptr::null_mut())
+            };
+            if h == INVALID_HANDLE_VALUE {
+                println!("{name} => open err={}", unsafe { GetLastError() });
+                continue;
+            }
+            unsafe {
+                let mut returned: DWORD = 0;
+                let mut qout = [0u8; 64];
+                let ok = DeviceIoControl(
+                    h,
+                    FSCTL_QUERY_USN_JOURNAL,
+                    std::ptr::null_mut(),
+                    0,
+                    qout.as_mut_ptr() as *mut core::ffi::c_void,
+                    64,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                );
+                println!(
+                    "{name} => QUERY {}",
+                    if ok != 0 { format!("OK id=0x{:x}", u64::from_le_bytes(qout[..8].try_into().unwrap())) } else { format!("err={}", GetLastError()) }
+                );
+                CloseHandle(h);
+            }
+        }
+        return;
+    }
+
+    // --route：路由×控制码矩阵（区分「USN 专项拦截」vs「卷 FSCTL 全面拦截」，并测试目录句柄直达路由）
+    if args.len() >= 2 && args[1] == "--route" {
+        const FSCTL_IS_VOLUME_MOUNTED: DWORD = 0x0009_0028; // fsctl 10，无害
+        const FSCTL_GET_NTFS_VOLUME_DATA: DWORD = 0x0009_0064; // fsctl 25，无害
+        unsafe fn ctl_result(h: HANDLE, code: DWORD, out: *mut u8, out_len: DWORD) -> String {
+            let mut returned: DWORD = 0;
+            let ok = DeviceIoControl(
+                h,
+                code,
+                std::ptr::null_mut(),
+                0,
+                out as *mut core::ffi::c_void,
+                out_len,
+                &mut returned,
+                std::ptr::null_mut(),
+            );
+            if ok != 0 {
+                "OK".to_string()
+            } else {
+                format!("err={}", GetLastError())
+            }
+        }
+        let routes: [(&str, String, DWORD); 3] = [
+            ("vol-focused \\\\.\\D:", "\\\\.\\D:".to_string(), 0),
+            ("dir-direct D:\\", "D:\\".to_string(), FILE_FLAG_BACKUP_SEMANTICS),
+            ("vol-focused \\\\.\\C:", "\\\\.\\C:".to_string(), 0),
+        ];
+        for (label, path, flags) in routes {
+            let wpath = to_wide(&path);
+            let h = unsafe {
+                CreateFileW(
+                    wpath.as_ptr(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null_mut(),
+                    OPEN_EXISTING,
+                    flags,
+                    std::ptr::null_mut(),
+                )
+            };
+            if h == INVALID_HANDLE_VALUE {
+                println!("{label} => open err={}", unsafe { GetLastError() });
+                continue;
+            }
+            unsafe {
+                let mut buf = [0u8; 256];
+                let mounted = ctl_result(h, FSCTL_IS_VOLUME_MOUNTED, std::ptr::null_mut(), 0);
+                let ntfsdata = ctl_result(h, FSCTL_GET_NTFS_VOLUME_DATA, buf.as_mut_ptr(), buf.len() as DWORD);
+                let query = ctl_result(h, FSCTL_QUERY_USN_JOURNAL, buf.as_mut_ptr(), buf.len() as DWORD);
+                println!("{label} => mounted={mounted} ntfsdata={ntfsdata} query_usn={query}");
+                // 目录句柄路由若 QUERY 通过，追加验证 ENUM（非管理员预期 err=5=权限，OK=金钥匙）
+                if query.starts_with("OK") {
+                    let mut med = MftEnumDataV0 { StartFileReferenceNumber: 0, Major: 2, Minor: 0 };
+                    let mut returned: DWORD = 0;
+                    let ok = DeviceIoControl(
+                        h,
+                        FSCTL_ENUM_USN_DATA,
+                        &mut med as *mut _ as *mut core::ffi::c_void,
+                        std::mem::size_of::<MftEnumDataV0>() as DWORD,
+                        buf.as_mut_ptr() as *mut core::ffi::c_void,
+                        65536,
+                        &mut returned,
+                        std::ptr::null_mut(),
+                    );
+                    println!("{label} => ENUM {}", if ok != 0 { "OK(!!!)".to_string() } else { format!("err={}", GetLastError()) });
+                }
+                CloseHandle(h);
+            }
+        }
+        return;
+    }
+
+    // --nt：绕过 kernel32 DeviceIoControl，直接 ntdll NtFsControlFile（区分用户态 Hook vs 内核层拦截）
+    if args.len() >= 2 && args[1] == "--nt" {
+        #[repr(C)]
+        struct IoStatusBlock {
+            status: i32,
+            _pad: u32,
+            information: usize,
+        }
+        #[link(name = "ntdll")]
+        extern "system" {
+            fn NtFsControlFile(
+                filehandle: HANDLE,
+                event: HANDLE,
+                apcroutine: *mut core::ffi::c_void,
+                apccontext: *mut core::ffi::c_void,
+                iostatusblock: *mut IoStatusBlock,
+                fscontrolcode: DWORD,
+                inputbuffer: *mut core::ffi::c_void,
+                inputbufferlength: DWORD,
+                outputbuffer: *mut core::ffi::c_void,
+                outputbufferlength: DWORD,
+            ) -> i32;
+        }
+        for root in ["C:\\", "D:\\"] {
+            let h = open_volume(root);
+            unsafe {
+                let mut iosb = IoStatusBlock { status: 0, _pad: 0, information: 0 };
+                let mut qout = [0u8; 64];
+                let st = NtFsControlFile(
+                    h,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut iosb,
+                    FSCTL_QUERY_USN_JOURNAL,
+                    std::ptr::null_mut(),
+                    0,
+                    qout.as_mut_ptr() as *mut core::ffi::c_void,
+                    64,
+                );
+                if st >= 0 {
+                    let jid = u64::from_le_bytes(qout[..8].try_into().unwrap());
+                    println!("{root} NT-QUERY OK journalId=0x{jid:x}");
+                } else {
+                    println!("{root} NT-QUERY status=0x{:08X} (C0000001=INVALID_FUNCTION, C0000022=ACCESS_DENIED)", st as u32);
+                }
+                CloseHandle(h);
+            }
+        }
+        return;
+    }
+
+    // --zero：access=0 打开卷（MSDN 对 QUERY_USN_JOURNAL 的推荐姿势，fsutil 内部同款）——测「按访问权分级拦截」假设
+    if args.len() >= 2 && args[1] == "--zero" {
+        let cases: [(&str, DWORD, DWORD); 3] = [
+            ("acc=0 flags=0", 0, 0),
+            ("acc=0 flags=BACKUP", 0, FILE_FLAG_BACKUP_SEMANTICS),
+            ("acc=0 flags=SEQ", 0, 0x0000_0004),
+        ];
+        for (name, acc, flg) in cases {
+            let path = to_wide("\\\\.\\D:");
+            let h = unsafe {
+                CreateFileW(path.as_ptr(), acc, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null_mut(), OPEN_EXISTING, flg, std::ptr::null_mut())
+            };
+            if h == INVALID_HANDLE_VALUE {
+                println!("{name} => open err={}", unsafe { GetLastError() });
+                continue;
+            }
+            unsafe {
+                let mut returned: DWORD = 0;
+                let mut qout = [0u8; 64];
+                let ok = DeviceIoControl(
+                    h,
+                    FSCTL_QUERY_USN_JOURNAL,
+                    std::ptr::null_mut(),
+                    0,
+                    qout.as_mut_ptr() as *mut core::ffi::c_void,
+                    64,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                );
+                print!("{name} => QUERY {}", if ok != 0 { format!("OK id=0x{:x}", u64::from_le_bytes(qout[..8].try_into().unwrap())) } else { format!("err={}", GetLastError()) });
+                // access=0 下 ENUM：若过滤被绕过，非管理员应得 NTFS 的 err=5（权限）而非 err=1
+                let mut med = MftEnumDataV0 { StartFileReferenceNumber: 0, Major: 2, Minor: 0 };
+                let mut out = vec![0u8; 65536];
+                let ok2 = DeviceIoControl(
+                    h,
+                    FSCTL_ENUM_USN_DATA,
+                    &mut med as *mut _ as *mut core::ffi::c_void,
+                    std::mem::size_of::<MftEnumDataV0>() as DWORD,
+                    out.as_mut_ptr() as *mut core::ffi::c_void,
+                    out.len() as DWORD,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                );
+                println!(" | ENUM {}", if ok2 != 0 { "OK(!!!)".to_string() } else { format!("err={}", GetLastError()) });
+                CloseHandle(h);
+            }
+        }
+        return;
+    }
+
+    // --selftest：合成 USN_RECORD_V2 数据验证解析逻辑（无需管理员，不受安全软件影响）
+    if args.len() >= 2 && args[1] == "--selftest" {
+        let mut idx = Index::new();
+        let mut buf: Vec<u8> = vec![0u8; 8]; // 页首游标占位
+        let mk = |buf: &mut Vec<u8>, frn: u64, parent: u64, dir: bool, name: &[u16]| {
+            let attrs = if dir { ATTR_DIR } else { 0x20 };
+            let start = buf.len();
+            buf.extend_from_slice(&0u32.to_le_bytes()); // RecordLength 占位
+            buf.extend_from_slice(&2u16.to_le_bytes()); // Major
+            buf.extend_from_slice(&0u16.to_le_bytes()); // Minor
+            buf.extend_from_slice(&frn.to_le_bytes()); // FRN @8
+            buf.extend_from_slice(&parent.to_le_bytes()); // ParentFRN @16
+            buf.extend_from_slice(&0i64.to_le_bytes()); // Usn @24
+            buf.extend_from_slice(&0i64.to_le_bytes()); // TimeStamp @32
+            buf.extend_from_slice(&0u32.to_le_bytes()); // Reason @40
+            buf.extend_from_slice(&0u32.to_le_bytes()); // SourceInfo @44
+            buf.extend_from_slice(&0u32.to_le_bytes()); // SecurityId @48
+            buf.extend_from_slice(&attrs.to_le_bytes()); // FileAttributes @52
+            buf.extend_from_slice(&((name.len() * 2) as u16).to_le_bytes()); // NameLength @56
+            buf.extend_from_slice(&(REC_HEADER as u16).to_le_bytes()); // NameOffset @58
+            assert_eq!(buf.len() - start, REC_HEADER);
+            for w in name {
+                buf.extend_from_slice(&w.to_le_bytes());
+            }
+            let rec_len = (buf.len() - start) as u32;
+            buf[start..start + 4].copy_from_slice(&rec_len.to_le_bytes());
+        };
+        mk(&mut buf, 111, 222, false, &"hello.txt".encode_utf16().collect::<Vec<u16>>());
+        let long_cn: Vec<u16> = "汉".encode_utf16().collect::<Vec<u16>>().repeat(100);
+        mk(&mut buf, 333, 444, true, &long_cn); // 100 汉字 → UTF-8 300 字节，压测 u16 长度
+        let cursor = unsafe { parse_v2_records(&buf, &mut idx) };
+        println!("selftest: entries={} (expect 2) cursor_zero={}", idx.entries.len(), cursor == 0);
+        let e0 = &idx.entries[0];
+        println!(
+            "  rec1: frn={} parent={} dir={} name={:?} len={} (expect 9)",
+            e0.frn, e0.parent, e0.is_dir, idx.name_of(0), e0.name_len
+        );
+        let e1 = &idx.entries[1];
+        println!(
+            "  rec2: frn={} parent={} dir={} name_len={} (expect 300)",
+            e1.frn, e1.parent, e1.is_dir, e1.name_len
+        );
+        assert_eq!(idx.entries.len(), 2);
+        assert_eq!(e0.name_len, 9);
+        assert_eq!(e1.name_len, 300);
+        assert!(e1.is_dir);
+        println!("selftest PASS —— 解析逻辑验证通过");
+        return;
+    }
+
+    let root = args[1].clone();
+    let interactive = args.iter().any(|a| a == "-i");
+
+    println!("== T2 spike：MFT 全量枚举（{root}）==");
+    println!("build: fsctl_enum=0x{:06X} rec_hdr=60B", FSCTL_ENUM_USN_DATA);
+    let (idx, secs) = build_index(&root);
+    let n = idx.entries.len();
+    let dirs = idx.entries.iter().filter(|e| e.is_dir).count();
+    println!(
+        "建库完成：{} 项（目录 {}）· {:.1}s · names {:.0}MB · entries {:.0}MB · frn 映射 {:.0}MB",
+        fmt(n),
+        fmt(dirs),
+        secs,
+        idx.names.len() as f64 / 1048576.0,
+        (idx.entries.len() * std::mem::size_of::<Entry>()) as f64 / 1048576.0,
+        idx.by_frn.capacity() as f64 * 16.0 / 1048576.0
+    );
+
+    if !interactive {
+        for q in [".dll", "报告", ".docx", "windows", "zzz-no-hit"] {
+            let (hits, ms) = search(&idx, q);
+            println!("检索 {q:?}: {} 命中 · {ms:.2}ms", fmt(hits.len()));
+        }
+        return;
+    }
+
+    let stdin = io::stdin();
+    loop {
+        print!("search> ");
+        io::stdout().flush().ok();
+        let mut line = String::new();
+        if stdin.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let q = line.trim();
+        if q.is_empty() {
+            break;
+        }
+        let (hits, ms) = search(&idx, q);
+        println!("  {} 命中 · {ms:.2}ms", fmt(hits.len()));
+        for i in hits.iter().take(15) {
+            println!("    {}", idx.name_of(*i));
+        }
+    }
+}

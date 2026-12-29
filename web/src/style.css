@@ -1,0 +1,223 @@
+/* ============================================================
+   素笺 Linen · 工程全局样式
+   tokens 单一事实源：@import 设计定稿文件（视觉 + 动效），不复制不漂移
+   顺序约束：@import 必须在 @tailwind 之前（postcss-import 先内联）
+   ============================================================ */
+@import '../visual/tokens-素笺.css';
+@import '../visual/motion-tokens-素笺.css';
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  font-family: var(--font-sans);
+  font-size: var(--fs-13);
+  line-height: var(--lh);
+  color: var(--ink);
+  background: var(--paper);
+}
+
+/* 滚动条：素笺纸色（原冷灰 #c0c4cc 作废） */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--line);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ink-3);
+}
+
+/* ---------- S2 翻页式视图切换（Transition page 类，全局供 App.vue 使用） ---------- */
+.page-enter-active {
+  animation: paper-drop var(--dur-view) var(--ease-out) both;
+}
+.page-leave-active {
+  animation: paper-leave 180ms var(--ease-in) both;
+}
+
+/* ---------- S7 时间线墨晕节点（VersionView 节点挂 .ink-spot 类） ---------- */
+.ink-spot {
+  animation: ink-spot-glow var(--dur-page) var(--ease-out) 150ms both;
+}
+
+/* ---------- S5 详情面板：纸签抽出 ---------- */
+.paper-slide-in {
+  animation: paper-slide 260ms var(--ease-out) 120ms both;
+}
+@keyframes paper-slide {
+  from {
+    opacity: 0;
+    transform: translateX(10px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.text-ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 目录树节点：长文件名省略号截断（批注#5），悬停看全名 */
+.el-tree {
+  min-width: 0;
+}
+.el-tree-node__content {
+  overflow: hidden;
+}
+.el-tree-node__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 侧栏收起态：菜单项窄边距，避免图标被裁切 */
+.el-menu--collapse .el-menu-item {
+  padding: 0 14px !important;
+}
+
+/* ---------- 素笺组件层对齐（EP 组件 → 定稿质感） ---------- */
+/* 衬线标题（视图 h2 / 设置分区 / 统计大数共用） */
+.serif-title {
+  font-family: var(--font-serif);
+  font-weight: 700;
+  letter-spacing: 1.5px;
+}
+/* 等宽 FR 编号（设置分区标题右侧，批注#4 数字字母兼容方案） */
+.fr-tag {
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  font-weight: 400;
+  color: var(--ink-3);
+  letter-spacing: 0;
+  margin-left: 8px;
+}
+/* 来源胶囊（微信/钉钉/本机） */
+.src-pill {
+  font-size: var(--fs-11);
+  padding: 2px 10px;
+  border-radius: var(--r-pill);
+}
+.src-pill.wx {
+  color: var(--ok);
+  background: var(--moss-50);
+}
+.src-pill.dd {
+  color: var(--warn);
+  background: var(--warn-100);
+}
+.src-pill.lo {
+  color: var(--ink-3);
+  background: var(--panel-2);
+}
+/* 统计大数（衬线 + 等宽数字，S11 滚动目标） */
+.stat-num {
+  font-family: var(--font-serif);
+  font-size: 22px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums lining-nums;
+}
+/* 数字滚动期间禁止换行抖动 */
+.stat-num {
+  min-width: 4ch;
+  display: inline-block;
+}
+/* 主内容区纸底 */
+.paper-bg {
+  background: var(--paper);
+}
+/* 侧栏：素笺面板底 + 右边界线（批注#2 显式声明，防 Tailwind 冷灰覆盖） */
+.side-aside {
+  background: var(--panel);
+  border-right: 1px solid var(--line);
+}
+.vol-divider {
+  border-top: 1px solid var(--line-soft);
+}
+
+/* ---------- S3+S4：el-table 行落纸 + 墨晕（检索/浏览表格通用） ---------- */
+.paper-bg .el-table__row {
+  animation: row-drop 240ms var(--ease-out) both;
+}
+.paper-bg .el-table__row:nth-child(1) { animation-delay: 60ms; }
+.paper-bg .el-table__row:nth-child(2) { animation-delay: 84ms; }
+.paper-bg .el-table__row:nth-child(3) { animation-delay: 108ms; }
+.paper-bg .el-table__row:nth-child(4) { animation-delay: 132ms; }
+.paper-bg .el-table__row:nth-child(5) { animation-delay: 156ms; }
+.paper-bg .el-table__row:nth-child(6) { animation-delay: 180ms; }
+.paper-bg .el-table__row:nth-child(7) { animation-delay: 204ms; }
+.paper-bg .el-table__row:nth-child(8) { animation-delay: 228ms; }
+.paper-bg .el-table__row:nth-child(n + 9) { animation-delay: 252ms; }
+@keyframes row-drop {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+/* S4 墨点晕开：命中高亮 mark（素笺墨色底） */
+.el-table mark {
+  display: inline-block;
+  background: #ead9a8;
+  color: var(--ink);
+  border-radius: 3px;
+  padding: 0 2px;
+  animation: ink-bloom 200ms var(--ease-out) both;
+  animation-delay: 120ms;
+}
+@keyframes ink-bloom {
+  from {
+    opacity: 0;
+    transform: scale(0.6);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* ---------- 动效微交互（S8/S10/S12：EP 组件皮肤级对齐） ---------- */
+/* S8 按压微陷：全按钮族 */
+.el-button:active {
+  transform: scale(0.96);
+  transition: transform var(--dur-micro) var(--ease-out);
+}
+/* S12 进度条：苔藓缓涨（覆盖 EP 渐变与时长） */
+.el-progress-bar__inner {
+  transition: width 300ms var(--ease-io) !important;
+  background: linear-gradient(90deg, var(--moss-300), var(--moss-500));
+}
+/* S10 开关拨杆：对齐缓动家族 */
+.el-switch__core {
+  transition: background var(--dur-quick) var(--ease-out) !important;
+}
+.el-switch__action {
+  transition: left 200ms var(--ease-out) !important;
+}
+/* 主按钮色已被 tokens 的 --el-color-primary 接管，无需再覆盖 */
+
+/* ---------- 降级（必须保留，来自 motion tokens，重复声明以防合并丢失） ---------- */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

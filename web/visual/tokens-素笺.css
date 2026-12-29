@@ -1,0 +1,116 @@
+/* ============================================================
+   素笺 Linen · 设计 Tokens v1.0（视觉终稿配套）
+   目标格式：Element Plus CSS 变量（--el-*）—— 直接粘贴进全局样式
+   ============================================================ */
+
+/* ---------- Element Plus 变量映射（web/src/style.css 引入） ---------- */
+:root {
+  /* 主色：苔绿（降饱和灰调版） */
+  --el-color-primary: #6e7a62;
+  --el-color-primary-light-3: #a8b29e;   /* moss-300 hover */
+  --el-color-primary-light-5: #e5e9de;   /* moss-100 */
+  --el-color-primary-light-7: #f2f4ee;   /* moss-50 */
+  --el-color-primary-light-8: #f6f7f3;
+  --el-color-primary-light-9: #f9faf6;
+  --el-color-primary-dark-2: #5c6a51;    /* moss-600 active */
+
+  /* 功能色 */
+  --el-color-success: #5d8a4e;
+  --el-color-warning: #a2780a;
+  --el-color-danger: #b5543d;
+  --el-color-error: #b5543d;
+  --el-color-info: #a29a8a;
+
+  /* 中性：纸墨体系 */
+  --el-bg-color: #fffdf9;                /* 卡片/面板 */
+  --el-bg-color-page: #f7f4ee;           /* 页面纸底 */
+  --el-bg-color-overlay: #fffdf9;
+  --el-text-color-primary: #35312b;      /* 墨 */
+  --el-text-color-regular: #6b645a;      /* 墨-2 */
+  --el-text-color-secondary: #a29a8a;    /* 墨-3 */
+  --el-text-color-placeholder: #a29a8a;
+  --el-border-color: #e5dfd3;
+  --el-border-color-light: #eee8dc;
+  --el-border-color-lighter: #f0eae0;
+  --el-fill-color: #f6f1e7;              /* panel-2 */
+  --el-fill-color-light: #f6f1e7;
+  --el-fill-color-lighter: #faf6ec;
+  --el-fill-color-blank: #fffdf9;
+
+  /* 字阶（1.2 小三度） */
+  --el-font-size-extra-small: 11px;
+  --el-font-size-small: 12px;
+  --el-font-size-base: 13px;
+  --el-font-size-medium: 15px;
+  --el-font-size-large: 18px;
+  --el-font-size-extra-large: 20px;
+  --el-font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  --el-line-height-primary: 1.75;
+
+  /* 圆角三级 */
+  --el-border-radius-base: 8px;          /* 控件 */
+  --el-border-radius-small: 6px;
+  --el-border-radius-round: 99px;        /* 胶囊 */
+
+  /* 阴影三级 */
+  --el-box-shadow-light: 0 1px 6px rgba(88,76,58,.05), 0 1px 2px rgba(88,76,58,.03);
+  --el-box-shadow: 0 4px 14px rgba(88,76,58,.10);
+  --el-box-shadow-dark: 0 12px 36px rgba(88,76,58,.18);
+}
+
+/* ---------- 品牌资产变量（通用 :root 版，框架无关） ---------- */
+:root {
+  /* 纸与墨 */
+  --paper: #f7f4ee;
+  --panel: #fffdf9;
+  --panel-2: #f6f1e7;
+  --line: #e5dfd3;
+  --line-soft: #eee8dc;
+  --ink: #35312b;
+  --ink-2: #6b645a;
+  --ink-3: #a29a8a;
+
+  /* 苔绿六阶（v4 降饱和灰调版） */
+  --moss-50: #f2f4ee;
+  --moss-100: #e5e9de;
+  --moss-300: #a8b29e;
+  --moss-500: #6e7a62;
+  --moss-600: #5c6a51;
+  --moss-700: #4b5842;
+
+  /* 语义色 */
+  --ok: #5d8a4e;
+  --warn: #a2780a;
+  --warn-100: #f6ecd7;
+  --dgr: #b5543d;
+  --dgr-700: #9a4430;
+
+  /* 字阶（px） */
+  --fs-11: 11px; --fs-12: 12px; --fs-13: 13px;
+  --fs-15: 15px; --fs-18: 18px; --fs-20: 20px;
+  --lh: 1.75;
+
+  /* 阴影三级 */
+  --sh-1: 0 1px 6px rgba(88,76,58,.05), 0 1px 2px rgba(88,76,58,.03);
+  --sh-2: 0 4px 14px rgba(88,76,58,.10);
+  --sh-3: 0 12px 36px rgba(88,76,58,.18);
+
+  /* 圆角三级 */
+  --r-lg: 12px; --r-md: 8px; --r-pill: 99px;
+
+  /* 焦点环 */
+  --ring: 0 0 0 3px rgba(107,125,90,.18);
+
+  /* 字体配对：衬线 display + 无衬线 body（editorial） */
+  --font-serif: Georgia, "Source Han Serif SC", "Noto Serif SC", "SimSun", serif;
+  --font-sans: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: Consolas, "Cascadia Mono", monospace;
+}
+
+/* ---------- 交互态速查（前端还原对照） ----------
+   hover：  控件边框 → --moss-300；行/菜单项背景 → --moss-50
+   active： 背景 → --moss-100；主按钮背景 → --moss-700
+   focus：  统一焦点环 --ring（勿用默认 outline）
+   disabled：opacity .4~.5 + cursor not-allowed，主按钮同时去阴影
+   选中态：  侧栏项 inset 2px 左条 --moss-500 + --moss-50 底
+   ---------- */

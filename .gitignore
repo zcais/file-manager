@@ -1,0 +1,13 @@
+# Rust
+target/
+**/*.rs.bk
+
+# Node / 前端
+node_modules/
+web/dist/
+
+# 会话产物与日志
+temp_files/
+core/*.log
+core/spike-result.txt
+bench-output.txt

@@ -1,0 +1,57 @@
+/* ============================================================
+   素笺动效 Tokens v1.0 —— 「纸的运动语言」（前端工程引入版）
+   来源：素笺动效版 v1（12 镜，评审一次通过）
+   总纲：轻 · 稳 · 无声 —— 位移 ≤6px · 无 overshoot · 离场=翻过去
+   用法：全局样式引入本文件；入场统一用 .m-in 工具类或对应 keyframes
+   ============================================================ */
+
+/* ---------- 缓动三家族（禁 linear / 禁 bounce） ---------- */
+:root {
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);   /* 入场主力：快出慢收 */
+  --ease-in:  cubic-bezier(0.55, 0, 1, 0.45);  /* 离场：加速离开 */
+  --ease-io:  cubic-bezier(0.65, 0, 0.35, 1);  /* 屏内状态移动（进度条、拨杆） */
+
+  /* 时长四档 */
+  --dur-micro: 90ms;   /* S8 按压回弹 */
+  --dur-quick: 200ms;  /* S4 墨晕 / S9 翻面 / S10 拨杆 */
+  --dur-view:  260ms;  /* S5 纸签 / S7b 卡片浮起 */
+  --dur-page:  320ms;  /* S1 纸页轻落 / S7 墨晕 */
+}
+
+/* ---------- 核心关键帧（对应分镜镜号） ---------- */
+@keyframes paper-drop {        /* S1/S2/S3/S7b 通用入场：落纸 */
+  from { opacity: 0; transform: translateY(var(--drop, 4px)); }
+  to   { opacity: 1; transform: none; }
+}
+@keyframes paper-leave {       /* S2 旧页离场：加速离开，180ms easeIn */
+  from { opacity: 1; } to { opacity: 0; }
+}
+@keyframes ink-bloom {         /* S4 关键词墨晕：scale 0.6→1 */
+  from { opacity: 0; transform: scale(.6); }
+  to   { opacity: 1; transform: scale(1); }
+}
+@keyframes ink-spot-glow {     /* S7 全稿唯一高光：55% 处 1.18 过冲回落 */
+  0%   { opacity: 0; transform: scale(.4); }
+  55%  { opacity: 1; transform: scale(1.18); }
+  100% { opacity: 1; transform: scale(1); }
+}
+@keyframes dot-pop {           /* S6 圆点链：scale 0.4→1 */
+  from { opacity: 0; transform: scale(.4); }
+  to   { opacity: 1; transform: scale(1); }
+}
+
+/* ---------- 交错节奏（项数多时缩间隔，不拖总时长） ---------- */
+/* 列表行：24ms/行，8 行封顶后统一 252ms，总时长 ≤400ms */
+/* 时间线卡片：40ms/张；版本圆点链：30ms/点；首屏三段递进：80ms/段 */
+
+/* ---------- 微交互速查 ---------- */
+/* S8 按压：  .btn:active{transform:scale(.96)} + --dur-micro easeOut */
+/* S9 翻面：  箭头 rotateX(90deg) 75ms easeIn → 换字符 → 回翻 75ms */
+/* S10 拨杆： left 200ms easeOut + active 圆点 scale(.9) */
+/* S11 数字： rAF 指数缓出 e=1-2^(-10p)，600ms，仅首次触发 */
+/* S12 进度： width 300ms easeInOut */
+
+/* ---------- 降级（必须保留） ---------- */
+@media (prefers-reduced-motion: reduce) {
+  * { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}
