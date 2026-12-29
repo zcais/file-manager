@@ -1,4 +1,5 @@
 name: spike-bench
+# r8: 特权启用决胜轮（SeManageVolumePrivilege）
 
 on:
   workflow_dispatch:
