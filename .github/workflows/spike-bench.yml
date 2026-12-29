@@ -83,3 +83,23 @@ jobs:
             core/monitor-output.txt
             env-baseline.txt
           if-no-files-found: warn
+
+      - name: Commit logs back (公开分支 raw 可读，免认证)
+        if: always()
+        shell: pwsh
+        env:
+          LOGS_BRANCH: cleanroom-logs
+        run: |
+          git config user.email "ci@cleanroom.local"
+          git config user.name "cleanroom-ci"
+          git checkout --orphan logs-tmp 2>$null
+          git rm -rf --quiet . 2>$null
+          $stamp = Get-Date -Format "yyyy-MM-dd_HH-mm-ss"
+          New-Item -ItemType Directory -Force -Path $stamp | Out-Null
+          foreach ($f in @("core\bench-output.txt","core\bench-synth.txt","core\monitor-output.txt","env-baseline.txt")) {
+            if (Test-Path $f) { Copy-Item $f "$stamp\" }
+          }
+          Set-Content -Path "RUN-INFO.txt" -Value "run_id=$env:GITHUB_RUN_ID sha=$env:GITHUB_SHA time=$stamp"
+          git add -A
+          git commit -m "cleanroom logs $stamp (run $($env:GITHUB_RUN_ID))"
+          git push --force "https://x-access-token:$($env:GITHUB_TOKEN)@github.com/$env:GITHUB_REPOSITORY.git" "logs-tmp:cleanroom-logs"
