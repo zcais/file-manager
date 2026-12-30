@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "主窗口默认能力：事件监听（rebuild/monitor 进度推送）+ 自定义命令",
+  "description": "主窗口默认能力：事件监听（rebuild/monitor 进度推送）+ 自定义命令。FR-10 文件预览走 assetProtocol（tauri.conf.json security 段），无需此处授权。",
   "windows": ["main"],
   "permissions": ["core:default"]
 }
