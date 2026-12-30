@@ -12,10 +12,12 @@ tauri-build = { version = "2", features = [] }
 custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-shell = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 monitor = { path = "../../core/crates/monitor" }
 store = { path = "../../core/crates/store" }
+versioning = { path = "../../core/crates/versioning" }
+dedupe = { path = "../../core/crates/dedupe" }
 rayon = "1.10"

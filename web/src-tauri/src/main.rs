@@ -8,6 +8,7 @@
 use monitor::Change;
 use rayon::prelude::*;
 use serde::Serialize;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
@@ -93,16 +94,19 @@ impl MemoryIndex {
     }
 
     /// FRN → 完整路径（父链回溯 + 迭代）。
-    /// 终止条件：parent==自身（MFT 根）或 parent==0/5（卷根，遍历路线根不入索引）
+    /// 终止条件：parent==自身（MFT 根）或 parent==0/5（卷根，遍历路线根不入索引）。
+    /// 终止时当前节点必须先入 parts——它是顶层目录名；
+    /// 曾经直接 break 丢掉这一层，导致检索路径 D:\两单\惠民 显示成 D:\惠民（2027-01 修复）
     fn path_of(&self, frn: u64) -> Option<String> {
         let mut parts = Vec::new();
         let mut cur = frn;
         for _ in 0..64 {
             let e = self.find_by_frn(cur)?;
-            if e.parent == cur || e.parent == 0 || e.parent == 5 {
+            let at_root = e.parent == cur || e.parent == 0 || e.parent == 5;
+            parts.push(self.name_of(e).to_string());
+            if at_root {
                 break;
             }
-            parts.push(self.name_of(e).to_string());
             cur = e.parent;
         }
         parts.reverse();
@@ -158,6 +162,38 @@ struct AppState {
     store: Mutex<Option<Store>>,
     volume: Mutex<String>,
     db_path: Mutex<String>,
+    // 版本管理（T6）：快照库独立于索引库——只追加，绝不被 rebuild 冲掉
+    versions: Mutex<Option<versioning::Versions>>,
+    versions_root: Mutex<String>,
+    // 受管目录（自动快照范围），设置页可改；启动时读 FM_MANAGED_DIRS（分号分隔）
+    managed_dirs: Mutex<Vec<String>>,
+    // 自动快照防抖：frn → 上次入队时刻；500ms 窗口内的重复 Modified 不重复快照
+    debounce: Mutex<std::collections::HashMap<u64, std::time::Instant>>,
+    // 自动快照任务队列（独立线程消费，不阻塞监听线程）
+    snap_tx: Mutex<Option<std::sync::mpsc::Sender<PathBuf>>>,
+}
+
+static VERSION_DEBOUNCE_MS: u64 = 500;
+
+fn managed_contains(managed: &[String], volume: &str, path: &Path) -> bool {
+    let ps = path.to_string_lossy();
+    for m in managed {
+        let m_norm = m.trim_end_matches(['\\', '/']);
+        if m_norm.is_empty() {
+            continue;
+        }
+        // 受管目录带盘符直接前缀匹配；否则按「当前卷盘符 + 目录」拼出前缀
+        let prefix = if m_norm.contains(':') {
+            m_norm.to_string()
+        } else {
+            format!("{}\\{}", volume.trim_end_matches(['\\', ':']), m_norm)
+        };
+        let prefix = format!("{}\\", prefix.trim_end_matches(['\\', '/']));
+        if ps.starts_with(&prefix) {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Clone, Serialize)]
@@ -243,11 +279,14 @@ fn list_children(state: State<'_, AppState>, parent_frn: String) -> Result<Vec<C
 #[tauri::command]
 fn path_of(state: State<'_, AppState>, frn: String) -> Result<String, String> {
     let f = frn.parse::<u64>().map_err(|_| format!("非法 FRN：{frn}"))?;
+    let volume = state.volume.lock().unwrap().clone();
+    let prefix = format!("{}:", volume.trim_end_matches(['\\', ':']));
     state
         .idx
         .read()
         .unwrap()
         .path_of(f)
+        .map(|p| format!("{prefix}\\{p}"))
         .ok_or_else(|| format!("FRN {frn} 不在内存索引中"))
 }
 
@@ -312,6 +351,485 @@ fn index_status(state: State<'_, AppState>, listening: State<'_, Listening>) -> 
 }
 
 struct Listening(pub Arc<std::sync::atomic::AtomicBool>);
+
+// ---------- 版本管理（T6）：commands + 自动快照消费线程 ----------
+
+#[tauri::command]
+fn version_list_snapshots(state: State<'_, AppState>) -> Result<Vec<versioning::SnapshotInfo>, String> {
+    let guard = state.versions.lock().unwrap();
+    let v = guard.as_ref().ok_or("快照库未就绪")?;
+    v.list_snapshots().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn version_file_history(state: State<'_, AppState>, abs_path: String) -> Result<Vec<versioning::VersionInfo>, String> {
+    let guard = state.versions.lock().unwrap();
+    let v = guard.as_ref().ok_or("快照库未就绪")?;
+    v.file_history(&abs_path).map_err(|e| e.to_string())
+}
+
+#[derive(serde::Serialize)]
+struct FileGroupDto {
+    abs_path: String,
+    version_count: i64,
+    latest_at: u64,
+    latest_size: u64,
+    latest_hash: String,
+}
+
+#[tauri::command]
+fn version_list_files(state: State<'_, AppState>, limit: Option<usize>) -> Result<Vec<FileGroupDto>, String> {
+    let guard = state.versions.lock().unwrap();
+    let v = guard.as_ref().ok_or("快照库未就绪")?;
+    Ok(v.list_files(limit.unwrap_or(200))
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|g| FileGroupDto {
+            abs_path: g.abs_path,
+            version_count: g.version_count,
+            latest_at: g.latest_at,
+            latest_size: g.latest_size,
+            latest_hash: g.latest_hash,
+        })
+        .collect())
+}
+
+#[derive(serde::Serialize)]
+struct SnapReportDto {
+    snapshot_id: i64,
+    captured: usize,
+    skipped: usize,
+    new_blobs: usize,
+    reused_blobs: usize,
+    total_bytes: u64,
+    seconds: f64,
+}
+
+/// 立即快照（手动触发）。paths 为绝对路径数组（文件或目录）。
+#[tauri::command]
+fn version_snapshot_now(state: State<'_, AppState>, paths: Vec<String>) -> Result<SnapReportDto, String> {
+    let guard = state.versions.lock().unwrap();
+    let v = guard.as_ref().ok_or("快照库未就绪")?;
+    let volume = state.volume.lock().unwrap().clone();
+    let root = format!("{}\\", volume.trim_end_matches(['\\', ':']));
+    let pbs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    let root_path = PathBuf::from(&root);
+    let rep = v
+        .snapshot(&root_path, &pbs, "manual", &|_p| None)
+        .map_err(|e| e.to_string())?;
+    app_log(&format!("version: manual snapshot #{} captured={} skipped={}", rep.snapshot_id, rep.captured, rep.skipped));
+    Ok(SnapReportDto {
+        snapshot_id: rep.snapshot_id,
+        captured: rep.captured,
+        skipped: rep.skipped,
+        new_blobs: rep.new_blobs,
+        reused_blobs: rep.reused_blobs,
+        total_bytes: rep.total_bytes,
+        seconds: rep.seconds,
+    })
+}
+
+#[tauri::command]
+fn version_restore(state: State<'_, AppState>, version_id: i64, target: String) -> Result<String, String> {
+    let guard = state.versions.lock().unwrap();
+    let v = guard.as_ref().ok_or("快照库未就绪")?;
+    let volume = state.volume.lock().unwrap().clone();
+    let root = PathBuf::from(format!("{}\\", volume.trim_end_matches(['\\', ':'])));
+    let tp = PathBuf::from(&target);
+    let restored = v
+        .restore(&root, version_id, &tp, &|_p| None)
+        .map_err(|e| e)?;
+    app_log(&format!("version: restored v{version_id} -> {}", restored.display()));
+    Ok(restored.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn version_gc(state: State<'_, AppState>, dry_run: bool) -> Result<versioning::GcPreview, String> {
+    let guard = state.versions.lock().unwrap();
+    let v = guard.as_ref().ok_or("快照库未就绪")?;
+    v.gc(dry_run).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn version_diff(state: State<'_, AppState>, v1: i64, v2: i64) -> Result<Vec<String>, String> {
+    let guard = state.versions.lock().unwrap();
+    let v = guard.as_ref().ok_or("快照库未就绪")?;
+    v.diff_versions(v1, v2).map_err(|e| e)
+}
+
+#[derive(serde::Serialize)]
+struct VersionStats {
+    snapshots: i64,
+    blobs: i64,
+    bytes: i64,
+    root: String,
+    managed_dirs: Vec<String>,
+}
+
+#[tauri::command]
+fn version_stats(state: State<'_, AppState>) -> Result<VersionStats, String> {
+    let guard = state.versions.lock().unwrap();
+    let v = guard.as_ref().ok_or("快照库未就绪")?;
+    let (snapshots, blobs, bytes) = v.stats().map_err(|e| e.to_string())?;
+    Ok(VersionStats {
+        snapshots,
+        blobs,
+        bytes,
+        root: state.versions_root.lock().unwrap().clone(),
+        managed_dirs: state.managed_dirs.lock().unwrap().clone(),
+    })
+}
+
+/// 设置页改受管目录：全量替换（前端 localStorage 持久 + 后端热更新）
+#[tauri::command]
+fn version_set_managed_dirs(state: State<'_, AppState>, dirs: Vec<String>) -> Result<usize, String> {
+    let mut m = state.managed_dirs.lock().unwrap();
+    *m = dirs.iter().filter(|d| !d.trim().is_empty()).cloned().collect();
+    // 落盘（下次启动生效；提权进程读不到 setx 的环境变量，配置必须持久化）
+    let cfg_path = format!(
+        "{}\\filemanager\\managed_dirs.json",
+        std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())
+    );
+    if let Some(dir) = std::path::Path::new(&cfg_path).parent() {
+        std::fs::create_dir_all(dir).ok();
+    }
+    std::fs::write(&cfg_path, serde_json::to_string(&*m).map_err(|e| e.to_string())?).map_err(|e| format!("配置写入失败：{e}"))?;
+    Ok(m.len())
+}
+
+// ---------- 去重（FR）：三阶段扫描 + 硬链接化 ----------
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DupPathDto {
+    path: String,
+    size: u64,
+    mtime: u64,
+}
+
+#[derive(serde::Serialize)]
+struct DupGroupDto {
+    hash: String,
+    size: u64,
+    waste_bytes: u64,
+    paths: Vec<DupPathDto>,
+}
+
+/// 扫描重复文件。roots 为空 = 当前卷根（全卷扫描耗时长，前端应有预期提示）。
+#[tauri::command]
+fn dedupe_scan(state: State<'_, AppState>, roots: Vec<String>) -> Result<Vec<DupGroupDto>, String> {
+    let volume = state.volume.lock().unwrap().clone();
+    let vol_root = format!("{}\\", volume.trim_end_matches(['\\', ':']));
+    let list: Vec<PathBuf> = if roots.is_empty() {
+        vec![PathBuf::from(&vol_root)]
+    } else {
+        roots.iter().map(PathBuf::from).collect()
+    };
+    let rep = dedupe::scan(&list, &mut |_p, _n| {}).map_err(|e| format!("扫描失败：{e}"))?;
+    app_log(&format!(
+        "dedupe: scan {} files {} groups {:.1}s",
+        rep.scanned,
+        rep.groups.len(),
+        rep.seconds
+    ));
+    Ok(rep
+        .groups
+        .iter()
+        .map(|g| DupGroupDto {
+            hash: g.hash.clone(),
+            size: g.size,
+            waste_bytes: g.size * (g.paths.len() as u64 - 1),
+            paths: g
+                .paths
+                .iter()
+                .map(|p| DupPathDto {
+                    path: p.path.to_string_lossy().to_string(),
+                    size: p.size,
+                    mtime: p.mtime,
+                })
+                .collect(),
+        })
+        .collect())
+}
+
+#[derive(serde::Serialize)]
+struct LinkResultDto {
+    linked: Vec<String>,
+    failed: Vec<(String, String)>,
+}
+
+/// 硬链接化一组：keep 保全源；dup 的 size/mtime 必须传扫描时的值（原地写防护基线）。
+#[tauri::command]
+fn dedupe_link_group(
+    state: State<'_, AppState>,
+    keep: DupPathDto,
+    dups: Vec<DupPathDto>,
+) -> Result<LinkResultDto, String> {
+    let k = dedupe::DupPath {
+        path: PathBuf::from(&keep.path),
+        size: keep.size,
+        mtime: keep.mtime,
+    };
+    let ds: Vec<dedupe::DupPath> = dups
+        .iter()
+        .map(|d| dedupe::DupPath {
+            path: PathBuf::from(&d.path),
+            size: d.size,
+            mtime: d.mtime,
+        })
+        .collect();
+    let r = dedupe::hardlink_group(&k, &ds);
+    app_log(&format!(
+        "dedupe: linked {} failed {} (keep={})",
+        r.linked.len(),
+        r.failed.len(),
+        keep.path
+    ));
+    Ok(LinkResultDto {
+        linked: r.linked,
+        failed: r.failed,
+    })
+}
+
+// ---------- USN 环境自诊断（FR-16）----------
+
+#[derive(serde::Serialize)]
+struct UsnProbeDto {
+    name: String,
+    ok: bool,
+    last_error: u32,
+}
+
+#[derive(serde::Serialize)]
+struct UsnDiagnosisDto {
+    probes: Vec<UsnProbeDto>,
+    read_open: bool,
+    read_error: u32,
+    fsutil_ok: bool,
+    verdict: String,
+}
+
+/// 门禁指纹 + 降级通道可用性探测（良性 FSCTL 10/25 vs USN 系 36/44 逐个报告）
+#[tauri::command]
+fn usn_diagnose(state: State<'_, AppState>) -> Result<UsnDiagnosisDto, String> {
+    let volume = state.volume.lock().unwrap().clone();
+    let root = volume.trim_end_matches(['\\', ':']).to_string();
+    let d = monitor::diagnose_usn(&root);
+    app_log(&format!(
+        "diagnose: verdict={} read_open={} fsutil_ok={}",
+        d.verdict, d.read_open, d.fsutil_ok
+    ));
+    Ok(UsnDiagnosisDto {
+        probes: d
+            .probes
+            .into_iter()
+            .map(|p| UsnProbeDto { name: p.name.to_string(), ok: p.ok, last_error: p.last_error })
+            .collect(),
+        read_open: d.read_open,
+        read_error: d.read_error,
+        fsutil_ok: d.fsutil_ok,
+        verdict: d.verdict.to_string(),
+    })
+}
+
+/// 资源管理器定位文件（explorer /select）
+#[tauri::command]
+fn reveal_in_explorer(path: String) -> Result<(), String> {
+    std::process::Command::new("explorer")
+        .arg(format!("/select,{path}"))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("打开资源管理器失败：{e}"))
+}
+
+// ---- shell32 FFI：系统默认程序打开 / 移入回收站 ----
+#[allow(non_snake_case)]
+#[repr(C)]
+struct SHFILEOPSTRUCTW {
+    hwnd: *mut std::ffi::c_void,
+    wFunc: u32,
+    pFrom: *const u16,
+    pTo: *const u16,
+    fFlags: u16,
+    fAnyOperationsAborted: i32,
+    hNameMappings: *mut std::ffi::c_void,
+    lpszProgressTitle: *const u16,
+}
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: *mut std::ffi::c_void,
+        op: *const u16,
+        file: *const u16,
+        params: *const u16,
+        dir: *const u16,
+        show: i32,
+    ) -> isize;
+    fn SHFileOperationW(lp_file_op: *mut SHFILEOPSTRUCTW) -> i32;
+}
+const SW_SHOWNORMAL: i32 = 1;
+const FO_DELETE: u32 = 3;
+const FOF_SILENT: u16 = 0x4;
+const FOF_NOCONFIRMATION: u16 = 0x10;
+const FOF_ALLOWUNDO: u16 = 0x40;
+const FOF_NOERRORUI: u16 = 0x400;
+
+fn to_widez(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 用系统默认程序打开文件/目录（不存在时报错，索引可能滞后）
+#[tauri::command]
+fn open_path(path: String) -> Result<(), String> {
+    if path.is_empty() {
+        return Err("路径为空".into());
+    }
+    if !std::path::Path::new(&path).exists() {
+        return Err(format!("路径不存在（索引可能滞后）：{path}"));
+    }
+    let file = to_widez(&path);
+    let op = to_widez("open");
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // 返回值 > 32 为成功；否则是 SE_ERR_*
+    if (res as isize) <= 32 {
+        Err(format!("打开失败（ShellExecuteW = {}）", res as isize))
+    } else {
+        Ok(())
+    }
+}
+
+/// 删除并移入回收站（SHFileOperationW FOF_ALLOWUNDO；确认弹窗由前端负责）
+#[tauri::command]
+fn delete_to_trash(path: String) -> Result<(), String> {
+    if path.is_empty() {
+        return Err("路径为空".into());
+    }
+    if !std::path::Path::new(&path).exists() {
+        return Err(format!("路径不存在（可能已被删除）：{path}"));
+    }
+    let mut from: Vec<u16> = path.encode_utf16().collect();
+    from.extend_from_slice(&[0, 0]); // pFrom 双 NUL 结尾
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: std::ptr::null_mut(),
+        wFunc: FO_DELETE,
+        pFrom: from.as_ptr(),
+        pTo: std::ptr::null(),
+        fFlags: FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI,
+        fAnyOperationsAborted: 0,
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: std::ptr::null(),
+    };
+    let r = unsafe { SHFileOperationW(&mut op) };
+    if r != 0 {
+        return Err(format!("移入回收站失败（错误码 {r}）"));
+    }
+    if op.fAnyOperationsAborted != 0 {
+        return Err("操作已中止".into());
+    }
+    Ok(())
+}
+
+/// 重命名（同目录内改名；索引由 USN 监听自动跟进）
+#[tauri::command]
+fn rename_path(path: String, new_name: String) -> Result<String, String> {
+    let new_name = new_name.trim();
+    if new_name.is_empty() {
+        return Err("名称不能为空".into());
+    }
+    if new_name
+        .chars()
+        .any(|c| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return Err("名称不能包含 \\ / : * ? \" < > |".into());
+    }
+    if new_name.ends_with('.') || new_name.ends_with(' ') {
+        return Err("名称不能以点或空格结尾".into());
+    }
+    let src = std::path::Path::new(&path);
+    if !src.exists() {
+        return Err(format!("路径不存在（可能已被删除）：{path}"));
+    }
+    let Some(parent) = src.parent() else {
+        return Err("无法取得父目录".into());
+    };
+    let dst = parent.join(new_name);
+    if dst.exists() {
+        return Err(format!("同名项已存在：{new_name}"));
+    }
+    std::fs::rename(src, &dst).map_err(|e| format!("重命名失败：{e}"))?;
+    Ok(dst.to_string_lossy().to_string())
+}
+
+/// 自动快照消费线程：从队列取路径 → 受管目录最长前缀为快照根 → 单文件快照（trigger=auto）
+fn spawn_snapshot_worker(app: AppHandle, rx: std::sync::mpsc::Receiver<PathBuf>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        while let Ok(path) = rx.recv() {
+            // 全程在锁内借用 Versions（Connection 非 Clone，不能搬走）
+            let result: Result<Option<(i64, usize)>, String> = {
+                let app_state = app.state::<AppState>();
+                let guard = app_state.versions.lock().unwrap();
+                let Some(v) = guard.as_ref() else { continue };
+                let volume = app_state.volume.lock().unwrap().clone();
+                let managed = app_state.managed_dirs.lock().unwrap().clone();
+                let vol_root = format!("{}\\", volume.trim_end_matches(['\\', ':']));
+                // 受管目录最长前缀匹配为快照根（rel_path 稳定性关键）；无匹配回退卷根
+                let ps = path.to_string_lossy().to_string();
+                let mut best: Option<String> = None;
+                for m in &managed {
+                    let m_norm = m.trim_end_matches(['\\', '/']);
+                    if m_norm.is_empty() {
+                        continue;
+                    }
+                    let prefix = if m_norm.contains(':') {
+                        m_norm.to_string()
+                    } else {
+                        format!("{}\\{}", vol_root.trim_end_matches(['\\', ':']), m_norm)
+                    };
+                    if ps.starts_with(&format!("{}\\", prefix.trim_end_matches(['\\', '/']))) {
+                        best = Some(match best.take() {
+                            Some(b) if b.len() > prefix.len() => b,
+                            _ => prefix,
+                        });
+                    }
+                }
+                let snap_root = PathBuf::from(best.unwrap_or_else(|| vol_root.clone()));
+                v.snapshot(&snap_root, &[path.clone()], "auto", &|_p| None)
+                    .map(|rep| {
+                        if rep.captured > 0 {
+                            Some((rep.snapshot_id, rep.captured))
+                        } else {
+                            None
+                        }
+                    })
+                    .map_err(|e| e.to_string())
+            };
+            match result {
+                Ok(Some((sid, captured))) => {
+                    app_log(&format!("version: auto snapshot #{sid} captured={captured} ({})", path.display()));
+                    let _ = app.emit("fs://version-auto", serde_json::json!({
+                        "snapshotId": sid,
+                        "captured": captured,
+                        "path": path.to_string_lossy(),
+                    }));
+                }
+                Ok(None) => {
+                    // 全跳过（被占用/已消失）：落诊断日志（静默吞掉会无法定位钩子问题）
+                    app_log(&format!("version: auto snapshot captured=0 ({})", path.display()));
+                }
+                Err(e) => app_log(&format!("version: auto snapshot failed: {e}")),
+            }
+        }
+    })
+}
+
 
 // ---------- 日志工具（本地文件，验收与排障用） ----------
 
@@ -475,23 +993,40 @@ static REBUILDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 
 // ---------- 监听线程：fsutil-fallback 拿游标 → READ 循环 → 变更推事件 + 更新索引 ----------
 
-fn spawn_monitor(app: AppHandle, volume: String) -> std::thread::JoinHandle<()> {
-    let root = volume.trim_end_matches(['\\', ':']).to_string();
+fn spawn_monitor(
+    app: AppHandle,
+    volume: String,
+    saved_cursor: Option<(u64, u64)>,
+) -> std::thread::JoinHandle<()> {
+    // 只剥反斜杠不剥冒号：monitor::open_volume 拼 \\.\{root}，"D" 会变成非法的 \\.\D（err=2）
+    let root = volume.trim_end_matches('\\').to_string();
     std::thread::spawn(move || {
         let h = match monitor::open_volume(&root) {
             Ok(h) => h,
             Err(e) => {
+                app_log(&format!("monitor: open volume {root} failed err={e}（需要管理员）"));
                 let _ = app.emit("fs://monitor-error", format!("打开卷 {root} 失败 err={e}（需要管理员）"));
                 return;
             }
         };
-        let js = match monitor::query_journal(h, &root) {
-            Ok(js) => js,
+        let mut js = match monitor::query_journal(h, &root) {
+            Ok(mut js) => {
+                // DB 游标优先（上次实时消费到的位点）：query_journal 给的是 journal 当前头部，
+                // 直接用会重放上次退出以来的全部积压；两者取较新者，游标异常（journal 删除/重建）时回退头部
+                if let Some((jid, usn)) = saved_cursor {
+                    if jid == js.journal_id && usn > js.next_usn {
+                        js.next_usn = usn;
+                    }
+                }
+                js
+            }
             Err(e) => {
+                app_log(&format!("monitor: QUERY failed err={e}"));
                 let _ = app.emit("fs://monitor-error", format!("QUERY 失败 err={e}"));
                 return;
             }
         };
+        app_log(&format!("monitor: started journal=0x{:x} next_usn={}", js.journal_id, js.next_usn));
         let _ = app.emit(
             "fs://monitor-ready",
             format!("监听已启动 journal=0x{:x}", js.journal_id),
@@ -574,6 +1109,82 @@ fn spawn_monitor(app: AppHandle, volume: String) -> std::thread::JoinHandle<()> 
                             if let Some(st) = app.state::<AppState>().store.lock().unwrap().as_ref() {
                                 let _ = st.set_cursor(js.journal_id, js.next_usn);
                             }
+                            // 自动快照钩子（T6）：Modified × 受管目录 × 500ms 防抖 → 独立线程
+                            {
+                                let app_state = app.state::<AppState>();
+                                let managed = app_state.managed_dirs.lock().unwrap().clone();
+                                if !managed.is_empty() {
+                                    let volume = app_state.volume.lock().unwrap().clone();
+                                    let vol_prefix = format!("{}\\", volume.trim_end_matches(['\\', ':']));
+                                    // 诊断：每批变更类型统计（定位钩子断点用—— Modified 是否真的到达）
+                                    let mut n_mod = 0usize;
+                                    let mut n_created = 0usize;
+                                    let mut n_ren = 0usize;
+                                    let mut n_del = 0usize;
+                                    let mut n_other = 0usize;
+                                    for c in &changes {
+                                        match c {
+                                            Change::Modified { .. } => n_mod += 1,
+                                            Change::Created { .. } => n_created += 1,
+                                            Change::Renamed { .. } => n_ren += 1,
+                                            Change::Deleted { .. } => n_del += 1,
+                                            _ => n_other += 1,
+                                        }
+                                    }
+                                    app_log(&format!(
+                                        "version: batch total={} mod={} created={} renamed={} deleted={} other={}",
+                                        changes.len(), n_mod, n_created, n_ren, n_del, n_other
+                                    ));
+                                    for c in &changes {
+                                        if let Change::Modified { frn, parent, name, .. } = c {
+                                            // 路径解析：fsutil queryfilenamebyid 反查父目录（parent 是完整 64 位 FRN，
+                                            // 未被 mask；文件 frn 在 monitor 层已 mask 48 位、fsutil 拒收 err=87，不能用）。
+                                            // 映像级豁免通道，非提权可用；chcp 65001 保中文路径 UTF-8。
+                                            let vol_for_fsutil = format!("{}\\", volume.trim_end_matches(['\\', ':']));
+                                            let full: Option<String> = std::process::Command::new("cmd")
+                                                .args(["/c", "chcp", "65001", ">nul", "&", "fsutil", "file", "queryfilenamebyid", &vol_for_fsutil, &format!("0x{parent:016X}")])
+                                                .output()
+                                                .ok()
+                                                .filter(|o| o.status.success())
+                                                .and_then(|o| {
+                                                    // 输出行："A random link name to this file is \\?\D:\dir"——
+                                                    // 取 \\?\ 之后的路径部分（前缀说明文字必须剥掉，否则 is_file 恒 false）
+                                                    String::from_utf8_lossy(&o.stdout)
+                                                        .lines()
+                                                        .find(|l| l.contains(r"\\?\"))
+                                                        .and_then(|l| l.split_once(r"\\?\").map(|(_, dir)| dir))
+                                                        .map(|dir| format!("{dir}\\{name}"))
+                                                })
+                                                .filter(|cand| std::path::Path::new(cand).is_file());
+                                            if full.is_none() {
+                                                // 诊断：反查失败落日志（每周期的第一份即可定位环境问题）
+                                                app_log(&format!("version: parent lookup miss parent=0x{parent:016X} name={name}"));
+                                                continue;
+                                            }
+                                            let p = PathBuf::from(full.unwrap());
+                                            if !p.is_file() || !managed_contains(&managed, &volume, &p) {
+                                                continue;
+                                            }
+                                            let mut db = app_state.debounce.lock().unwrap();
+                                            let now = std::time::Instant::now();
+                                            let mut recent = false;
+                                            if let Some(t) = db.get(frn) {
+                                                recent = now.duration_since(*t).as_millis() < (VERSION_DEBOUNCE_MS as u128);
+                                            }
+                                            if recent {
+                                                continue;
+                                            }
+                                            db.insert(*frn, now);
+                                            if db.len() > 4096 {
+                                                db.retain(|_, t| now.duration_since(*t).as_secs() < 60);
+                                            }
+                                            if let Some(tx) = app_state.snap_tx.lock().unwrap().as_ref() {
+                                                let _ = tx.send(p);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         // 序列化为前端友好的 JSON（monitor::Change 不带 Serialize，映射到本地类型）
                         let payload: Vec<serde_json::Value> = changes
@@ -642,12 +1253,44 @@ fn main() {
     let volume = std::env::var("FM_VOLUME").unwrap_or_else(|_| "D:".into());
     let db_path = std::env::var("FM_DB")
         .unwrap_or_else(|_| format!("{}\\filemanager\\index.db", std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())));
+    let versions_root = std::env::var("FM_VERSIONS_DIR").unwrap_or_else(|_| {
+        format!("{}\\filemanager\\versions", std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into()))
+    });
+    // 受管目录：落盘配置优先（managed_dirs.json，设置页写入），FM_MANAGED_DIRS 环境变量兜底。
+    // 不能只靠环境变量：RunAs 提权进程用 consent 快照的旧环境块，setx 后的环境读不到。
+    let cfg_path = format!(
+        "{}\\filemanager\\managed_dirs.json",
+        std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())
+    );
+    let managed_dirs: Vec<String> = std::fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|s| {
+            // PowerShell 5.1 的 UTF8 编码会带 BOM（EF BB BF），serde_json 拒收——剥掉再解析
+            let s = s.trim_start_matches('\u{FEFF}').trim();
+            serde_json::from_str::<Vec<String>>(s).ok()
+        })
+        .unwrap_or_else(|| {
+            std::env::var("FM_MANAGED_DIRS")
+                .unwrap_or_default()
+                .split([';', '；'])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
+    if !managed_dirs.is_empty() {
+        app_log(&format!("managed_dirs: {} 条（{}）", managed_dirs.len(), managed_dirs.join("; ")));
+    }
 
     let state = AppState {
         idx: RwLock::new(MemoryIndex::new()),
         store: Mutex::new(None),
         volume: Mutex::new(volume.clone()),
         db_path: Mutex::new(db_path.clone()),
+        versions: Mutex::new(None),
+        versions_root: Mutex::new(versions_root.clone()),
+        managed_dirs: Mutex::new(managed_dirs),
+        debounce: Mutex::new(std::collections::HashMap::new()),
+        snap_tx: Mutex::new(None),
     };
 
     tauri::Builder::default()
@@ -661,7 +1304,23 @@ fn main() {
             resolve_path,
             resolve_path_chain,
             index_status,
-            rebuild_index
+            rebuild_index,
+            version_list_snapshots,
+            version_file_history,
+            version_list_files,
+            version_snapshot_now,
+            version_restore,
+            version_gc,
+            version_diff,
+            version_stats,
+            version_set_managed_dirs,
+            reveal_in_explorer,
+            open_path,
+            delete_to_trash,
+            rename_path,
+            dedupe_scan,
+            dedupe_link_group,
+            usn_diagnose
         ])
         .setup(move |app| {
             // 单实例守卫：防止双实例并发（DB 文件锁竞争 / 建库互相覆盖）。
@@ -737,15 +1396,37 @@ fn main() {
                 }
                 Err(e) => eprintln!("DB open failed: {e}"),
             }
+            // 快照库（T6）：独立目录/独立 DB，打开失败不阻塞主流程（版本功能降级不可用）
+            {
+                let vr = app.state::<AppState>().versions_root.lock().unwrap().clone();
+                match versioning::Versions::open(std::path::Path::new(&vr)) {
+                    Ok(v) => {
+                        app.state::<AppState>().versions.lock().unwrap().replace(v);
+                        app_log(&format!("versions: store ready at {vr}"));
+                    }
+                    Err(e) => app_log(&format!("versions: open failed at {vr}: {e}（版本功能不可用）")),
+                }
+                // 自动快照消费线程
+                let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
+                *app.state::<AppState>().snap_tx.lock().unwrap() = Some(tx);
+                spawn_snapshot_worker(app.handle().clone(), rx);
+            }
             // 从 DB 冷启动加载内存索引
             let n = load_from_store(&app.state::<AppState>());
             match n {
                 Ok(n) => println!("内存索引冷启动：{n} 项"),
                 Err(e) => eprintln!("冷启动失败：{e}"),
             }
-            // 启动监听线程
+            // 启动监听线程（传 DB 持久化游标：避免每次重启从 query_journal 旧位点重放数小时积压）
+            let saved_cursor = app
+                .state::<AppState>()
+                .store
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|s| s.cursor().ok());
             let apph = app.handle().clone();
-            spawn_monitor(apph, volume.clone());
+            spawn_monitor(apph, volume.clone(), saved_cursor);
             app.state::<Listening>().0.store(true, Ordering::Relaxed);
             Ok(())
         })
