@@ -25,6 +25,10 @@ struct Entry {
     #[serde(skip_serializing)]
     name_off: u32,
     name_len: u16,
+    #[serde(skip_serializing)]
+    py_off: u32, // py_full/py_init 字节偏移（与 name_off 独立）
+    #[serde(skip_serializing)]
+    py_len: u32, // 拼音段字节数（0=未生成）
     is_dir: bool,
 }
 
@@ -47,7 +51,6 @@ struct MemoryIndex {
     // FR-02·拼音检索（M2）：平行 arena；开关关闭时为空
     py_full: Vec<u8>,
     py_init: Vec<u8>,
-    py_starts: Vec<u32>,
     py_search: bool,
 }
 
@@ -66,7 +69,6 @@ impl MemoryIndex {
             frn_idx: Vec::new(),
             py_full: Vec::new(),
             py_init: Vec::new(),
-            py_starts: vec![0],
             py_search: false,
         }
     }
@@ -120,17 +122,19 @@ impl MemoryIndex {
             vol,
             name_off: start_idx as u32, // name_off = starts 数组下标（不是字节偏移！）
             name_len: (self.names.len() as u32 - off) as u16,
+            py_off: 0, // 拼音段写入时赋真值
+            py_len: 0,
             is_dir,
         });
         self.frn_idx.push((frn_key(vol, frn), idx));
-        // 拼音段：与 starts 严格锁步（每次 add 各推一段，序号永远平行）
+        // 拼音段：自描述 (py_off, py_len)，无邻接依赖
         if self.py_search {
-            let pidx = self.py_starts.len() - 1;
             let (full, initials) = Self::pinyin_of(&name_s);
-            self.py_starts[pidx] = self.py_full.len() as u32;
+            let e = self.entries.last_mut().unwrap();
+            e.py_off = self.py_full.len() as u32;
+            e.py_len = full.len() as u32;
             self.py_full.extend_from_slice(full.as_bytes());
             self.py_init.extend_from_slice(initials.as_bytes());
-            self.py_starts.push(self.py_full.len() as u32);
         }
     }
 
@@ -139,7 +143,7 @@ impl MemoryIndex {
         debug_assert_eq!(self.starts.len(), self.entries.len() + 1);
         self.frn_idx.sort_unstable_by_key(|e| e.0);
         if self.py_search {
-            debug_assert_eq!(self.py_starts.len(), self.entries.len() + 1);
+            debug_assert_eq!(self.py_full.len(), self.py_init.len());
         }
     }
 
@@ -178,12 +182,12 @@ impl MemoryIndex {
         self.entries[e_idx].name_off = slot as u32;
         self.entries[e_idx].name_len = (self.names.len() as u32 - off) as u16;
         if self.py_search {
-            let pslot = self.py_starts.len() - 1;
             let (full, initials) = Self::pinyin_of(&name_s);
-            self.py_starts[pslot] = self.py_full.len() as u32;
+            let e = &mut self.entries[e_idx];
+            e.py_off = self.py_full.len() as u32;
+            e.py_len = full.len() as u32;
             self.py_full.extend_from_slice(full.as_bytes());
             self.py_init.extend_from_slice(initials.as_bytes());
-            self.py_starts.push(self.py_full.len() as u32);
         }
     }
 
@@ -225,7 +229,7 @@ impl MemoryIndex {
         if q.is_empty() {
             return (Vec::new(), 0);
         }
-        let py_ok = self.py_search && self.py_starts.len() == self.entries.len() + 1;
+        let py_ok = self.py_search && self.py_full.len() == self.py_init.len();
         let quota = Arc::new(AtomicUsize::new(limit));
         let hits: Mutex<Vec<Hit>> = Mutex::new(Vec::new());
         let total = AtomicUsize::new(0);
@@ -242,15 +246,14 @@ impl MemoryIndex {
             } else {
                 false
             };
-            // 拼音兜底：全拼或首字母命中（py_starts 序号 == name_off，锁步不变式）
-            if !matched && py_ok {
-                let pi = e.name_off as usize;
-                let ps = self.py_starts[pi] as usize;
-                let pe = self.py_starts[pi + 1] as usize;
-                if ps < pe {
+            // 拼音兜底：全拼或首字母命中（自描述段 py_off/py_len，无邻接依赖）
+            if !matched && py_ok && e.py_len > 0 {
+                let ps = e.py_off as usize;
+                let pe = ps + e.py_len as usize;
+                if pe <= self.py_full.len() {
                     let full = std::str::from_utf8(&self.py_full[ps..pe]).unwrap_or("");
-                    let init = std::str::from_utf8(&self.py_init[ps..pe]).unwrap_or("");
-                    matched = full.contains(&q) || init.contains(&q);
+                    let ini = std::str::from_utf8(&self.py_init[ps..pe]).unwrap_or("");
+                    matched = full.contains(&q) || ini.contains(&q);
                 }
             }
             if matched {
