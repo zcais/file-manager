@@ -1,20 +1,33 @@
 // T4 USN 增量监听：FSCTL_READ_USN_JOURNAL 游标循环 + Reason 分类 + FRN 路径重建
-// 依赖 kernel32 裸 FFI（与 spike 同策略，量产期迁 windows crate）
+// 卷打开与 USN 系 FSCTL 走 windows crate 导入面（裸 kernel32 FFI 的 IAT 被系统 USN 门禁拦截，2026-12-30 E6/E10 实证）
 use std::ffi::c_void;
 
-type HANDLE = *mut c_void;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_CREATION_DISPOSITION, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ,
+    FILE_SHARE_MODE,
+};
+use windows::Win32::System::IO::DeviceIoControl;
+
 type DWORD = u32;
 type BOOL = i32;
-const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
-const GENERIC_READ: DWORD = 0x8000_0000;
+const INVALID_HANDLE_VALUE: HANDLE = HANDLE(-1isize as *mut c_void);
+
+/// windows crate API 失败时取底层 Win32 错误码（保持本模块 DWORD 错误语义）
+fn last_win32_error() -> DWORD {
+    let e = windows::core::Error::from_thread();
+    (e.code().0 & 0xFFFF) as DWORD
+}
+
 const FILE_SHARE_READ: DWORD = 1;
 const FILE_SHARE_WRITE: DWORD = 2;
 const OPEN_EXISTING: DWORD = 3;
 
-// CTL_CODE(0x09, 36/44/38, METHOD_BUFFERED, FILE_ANY_ACCESS)
-const FSCTL_QUERY_USN_JOURNAL: DWORD = 0x0009_0090;
-const FSCTL_ENUM_USN_DATA: DWORD = 0x0009_00b0;
-const FSCTL_READ_USN_JOURNAL: DWORD = 0x0009_00bb; // 功能号 47
+// FSCTL 控制码用 windows crate 官方常量（此前手写 0x90090/0x900B0 是错的——真实值
+// QUERY=0x900F4 / ENUM=0x900B3 / READ=0x90200，错误控制码被内核拒为 err=1，
+// 历史上被误判为「USN 门禁拦截」；2026-12-30 E18/E22 对照实证）
+use windows::Win32::System::Ioctl::{FSCTL_ENUM_USN_DATA, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL};
 
 const REC_HEADER: usize = 60;
 const ATTR_DIR: u32 = 0x0000_0010;
@@ -42,27 +55,9 @@ const _: fn() = || {
     let _ = std::mem::size_of::<ReadUsnJournalData>(); // 布局保留参考（实际读取走 read_changes 内的 Rud）
 };
 
+// CloseHandle / GetLastError 保留裸 FFI（非 USN 门禁判据；FSCTL 必须走上面的 windows crate 导入）
 #[link(name = "kernel32")]
 extern "system" {
-    fn CreateFileW(
-        lpfilename: *const u16,
-        dwdesiredaccess: DWORD,
-        dwsharemode: DWORD,
-        lpsecurityattributes: *mut c_void,
-        dwcreationdisposition: DWORD,
-        dwflagsandattributes: DWORD,
-        htemplatefile: HANDLE,
-    ) -> HANDLE;
-    fn DeviceIoControl(
-        hdevice: HANDLE,
-        dwiocontrolcode: DWORD,
-        lpinbuffer: *mut c_void,
-        ninbuffersize: DWORD,
-        lpoutbuffer: *mut c_void,
-        noutbuffersize: DWORD,
-        lpbytesreturned: *mut DWORD,
-        loverlapped: *mut c_void,
-    ) -> BOOL;
     fn CloseHandle(hobject: HANDLE) -> BOOL;
     fn GetLastError() -> DWORD;
 }
@@ -103,7 +98,7 @@ pub fn path_by_frn(root: &str, frn: u64) -> Option<String> {
     const FILE_READ_ATTRIBUTES: DWORD = 0x0080;
 
     // 提示句柄用 access=0（GENERIC_READ 需提权，非提权 shell err=5；access=0 实测可开）
-    let h = unsafe { open_volume_ro(root) }.ok()?;
+    let h = open_volume_ro(root).ok()?;
     let mk = |id: u64| FileIdDescriptor {
         dw_size: 24,
         ty: FILE_ID_TYPE_FILE_ID_DESCRIPTOR,
@@ -114,13 +109,13 @@ pub fn path_by_frn(root: &str, frn: u64) -> Option<String> {
     let mut hf = unsafe {
         OpenFileById(h, &mk(frn) as *const _ as *const c_void, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, std::ptr::null_mut(), FILE_FLAG_BACKUP_SEMANTICS)
     };
-    if hf == -1isize as HANDLE {
+    if hf == INVALID_HANDLE_VALUE {
         hf = unsafe {
             OpenFileById(h, &mk(frn & 0x0000_FFFF_FFFF_FFFF) as *const _ as *const c_void, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, std::ptr::null_mut(), FILE_FLAG_BACKUP_SEMANTICS)
         };
     }
-    unsafe { close_handle_raw(h) };
-    if hf == -1isize as HANDLE {
+    close_handle_raw(h);
+    if hf == INVALID_HANDLE_VALUE {
         return None;
     }
     let mut buf = [0u16; 1024];
@@ -143,7 +138,7 @@ fn to_wide(s: &str) -> Vec<u16> {
 }
 
 pub fn open_volume(root: &str) -> Result<HANDLE, DWORD> {
-    open_volume_with(root, GENERIC_READ)
+    open_volume_with(root, FILE_GENERIC_READ.0)
 }
 
 /// 零特权打开（USN 查询/读取不需要管理员，MSDN：access=0 即可）
@@ -152,22 +147,26 @@ pub fn open_volume_ro(root: &str) -> Result<HANDLE, DWORD> {
 }
 
 fn open_volume_with(root: &str, access: DWORD) -> Result<HANDLE, DWORD> {
-    let path = to_wide(&format!("\\\\.\\{}", root.trim_end_matches('\\')));
+    // 规范化：接受 "D" / "D:" / "D:\" ——调用方（前端命令）可能已剥掉冒号
+    let vol = root.trim().trim_end_matches(['\\', ':']);
+    if vol.is_empty() || vol.len() != 1 {
+        return Err(2); // ERROR_FILE_NOT_FOUND：非法卷根
+    }
+    let path = to_wide(&format!("\\\\.\\{}:", vol));
     let h = unsafe {
         CreateFileW(
-            path.as_ptr(),
+            PCWSTR(path.as_ptr()),
             access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            std::ptr::null_mut(),
-            OPEN_EXISTING,
-            0,
-            std::ptr::null_mut(),
+            FILE_SHARE_MODE(FILE_SHARE_READ | FILE_SHARE_WRITE),
+            None,
+            FILE_CREATION_DISPOSITION(OPEN_EXISTING),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
         )
     };
-    if h == INVALID_HANDLE_VALUE {
-        Err(unsafe { GetLastError() })
-    } else {
-        Ok(h)
+    match h {
+        Ok(h) => Ok(h),
+        Err(_) => Err(last_win32_error()),
     }
 }
 
@@ -222,7 +221,7 @@ pub fn enable_manage_volume_privilege() -> Result<(), DWORD> {
         let mut luid = Luid { LowPart: 0, HighPart: 0 };
         if LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) == 0 {
             let e = GetLastError();
-            CloseHandle(tok as *mut core::ffi::c_void);
+            CloseHandle(HANDLE(tok as *mut core::ffi::c_void));
             return Err(e);
         }
         let tp = TokPrivOneLuid { PrivilegeCount: 1, Luid: luid, Attributes: SE_PRIVILEGE_ENABLED };
@@ -231,11 +230,11 @@ pub fn enable_manage_volume_privilege() -> Result<(), DWORD> {
         SetLastError(0); // 清残留——AdjustTokenPrivileges 成功时可能留下旧值 1300 造成误报
         if AdjustTokenPrivileges(tok, 0, &tp, 64, prev.as_mut_ptr() as *mut core::ffi::c_void, &mut ret_len) == 0 {
             let e = GetLastError();
-            CloseHandle(tok as *mut core::ffi::c_void);
+            CloseHandle(HANDLE(tok as *mut core::ffi::c_void));
             return Err(e);
         }
         let e = GetLastError();
-        CloseHandle(tok as *mut core::ffi::c_void);
+        CloseHandle(HANDLE(tok as *mut core::ffi::c_void));
         if e == ERROR_NOT_ALL_ASSIGNED {
             // 令牌根本不含该特权（非管理员）——保持原错误码语义
             return Err(ERROR_NOT_ALL_ASSIGNED);
@@ -256,16 +255,16 @@ pub fn query_journal(h: HANDLE, root: &str) -> Result<JournalState, DWORD> {
         DeviceIoControl(
             h,
             FSCTL_QUERY_USN_JOURNAL,
-            std::ptr::null_mut(),
+            None,
             0,
-            out.as_mut_ptr() as *mut c_void,
+            Some(out.as_mut_ptr() as *mut c_void),
             64,
-            &mut returned,
-            std::ptr::null_mut(),
+            Some(&mut returned),
+            None,
         )
     };
-    if ok == 0 {
-        let e = unsafe { GetLastError() };
+    if ok.is_err() {
+        let e = last_win32_error();
         if e == 1 {
             // USN 门禁：QUERY 被拦 → fsutil 兜底（见上）
             if let Some(s) = query_journal_via_fsutil(root) {
@@ -276,7 +275,9 @@ pub fn query_journal(h: HANDLE, root: &str) -> Result<JournalState, DWORD> {
     }
     Ok(JournalState {
         journal_id: u64::from_le_bytes(out[..8].try_into().unwrap()),
-        next_usn: u64::from_le_bytes(out[8..16].try_into().unwrap()),
+        // USN_JOURNAL_DATA_V0 布局：UsnJournalID@0, FirstUsn@8, NextUsn@16（此前误读 FirstUsn 为游标，
+        // 导致 ENUM 的 HighUsn < 实际游标，内核拒 err=1——2026-12-30 排查确认）
+        next_usn: u64::from_le_bytes(out[16..24].try_into().unwrap()),
     })
 }
 
@@ -364,93 +365,94 @@ pub struct UsnDiagnosis {
 }
 
 pub fn diagnose_usn(root: &str) -> UsnDiagnosis {
-    // CTL_CODE(DeviceType=9, func, METHOD_BUFFERED, FILE_ANY_ACCESS)
-    let code = |func: DWORD| -> DWORD { (0x0000_0009 << 16) | (func << 2) };
-    let probe = |name: &'static str, func: DWORD, inbuf: *mut c_void, inlen: DWORD| -> UsnProbe {
-        // 探针句柄：优先 GENERIC_READ（管理员；与生产 READ 路径一致），非管理员退零特权
-        let h = match open_volume(root).or_else(|_| open_volume_ro(root)) {
-            Ok(h) => h,
-            Err(e) => return UsnProbe { name, ok: false, last_error: e },
-        };
-        let mut out = [0u8; 64];
-        let mut ret: DWORD = 0;
-        let ok = unsafe {
-            DeviceIoControl(h, code(func), inbuf, inlen, out.as_mut_ptr() as *mut c_void, out.len() as DWORD, &mut ret, std::ptr::null_mut())
-        };
-        let err = if ok == 0 { unsafe { GetLastError() } } else { 0 };
-        close_handle(h);
-        UsnProbe { name, ok: ok != 0, last_error: err }
-    };
-    // 良性对照组：GET_RETRIEVAL_POINTERS(10) / GET_NTFS_FILE_RECORD(25)——空入参必失败，
-    // 但失败码可区分「门禁 err=1」与「参数错 err=87」
-    let mut probes = Vec::new();
-    probes.push(probe("FSCTL 10 检索指针", 10, std::ptr::null_mut(), 0));
-    probes.push(probe("FSCTL 25 文件记录", 25, std::ptr::null_mut(), 0));
-    // USN 系：QUERY(36) / ENUM(44)。38(CREATE) 有副作用不探测
-    probes.push(probe("FSCTL 36 USN查询", 36, std::ptr::null_mut(), 0));
-    let med = [0u8; 16]; // ENUM 需要输入缓冲，空缓冲同样能暴露拦截错误码
-    let med_ptr = &med as *const _ as *mut c_void;
-    probes.push(probe("FSCTL 44 USN枚举", 44, med_ptr, med.len() as DWORD));
+    // 按生产调用序列单趟探测（2026-12-30 实验结论）：
+    // - 旧畸形探针（空参 10/25）本身会触发拦截（E15），已移除；
+    // - ENUM 必须与 QUERY 同句柄（E16/E17：重开句柄后 ENUM 被拦；E18：同句柄 QUERY→ENUM 通过），
+    //   与生产 build_inventory 的序列一致。
+    let mut probes: Vec<UsnProbe> = Vec::new();
 
-    let query = &probes[2]; // FSCTL 36 USN查询
-    let e10 = probes[0].last_error;
-    let e25 = probes[1].last_error;
-    let benign_not_1 = (e10 != 0 && e10 != 1) || (e25 != 0 && e25 != 1);
-
-    // READ 通道：走生产路径 query_journal（QUERY 拦截时自动 fsutil 兜底）
-    let mut read_open = false;
-    let mut read_error = 0u32;
-    let mut fsutil_ok = false;
+    // 1+2) QUERY 与 ENUM：同句柄先后发（生产 build_inventory 的真实序列）
+    let (mut query_ok, mut query_err, mut js) = (false, 0u32, None);
+    let (mut enum_ok, mut enum_err) = (false, 0u32);
     if let Ok(h) = open_volume(root).or_else(|_| open_volume_ro(root)) {
         match query_journal(h, root) {
-            Ok(js) => {
-                // QUERY 被拦但 query_journal 仍返回 Ok = fsutil 兜底通道生效
-                fsutil_ok = !query.ok;
-                // READ 探测直走生产 read_changes（bytes_to_wait=0 非阻塞探测）——测线上真实链路
-                match read_changes(h, &js, 1) {
-                    Ok(_) => read_open = true,
-                    Err(e) => read_error = e,
+            Ok(state) => {
+                query_ok = true;
+                // ENUM 紧随 QUERY，同一句柄（E18 通过序列）
+                match enum_mft(h, state.next_usn, &mut |_frn, _parent, _name, _is_dir| {}) {
+                    Ok(()) => enum_ok = true,
+                    Err(e) => enum_err = e,
                 }
+                js = Some(state);
             }
-            Err(_e) => {}
+            Err(e) => query_err = e,
         }
         close_handle(h);
     }
+    probes.push(UsnProbe { name: "QUERY(36) 生产通道", ok: query_ok, last_error: query_err });
+    probes.push(UsnProbe { name: "ENUM(44) 全量建库", ok: enum_ok, last_error: enum_err });
 
-    let verdict = if query.ok {
+    // 3) READ：生产 read_changes 非阻塞探测（bytes_to_wait=0）
+    let mut read_open = false;
+    let mut read_error = 0u32;
+    if let Some(state) = &js {
+        if let Ok(h) = open_volume(root).or_else(|_| open_volume_ro(root)) {
+            match read_changes(h, state, 1) {
+                Ok(_) => read_open = true,
+                Err(e) => read_error = e,
+            }
+            close_handle(h);
+        }
+    }
+    probes.push(UsnProbe { name: "READ(46) 直调", ok: read_open, last_error: read_error });
+
+    let query = &probes[0];
+    let _ = query; // probes[0] 供上层展示；verdict 以生产链路实测为准
+    // READ 打开 = 增量监听生产链路完整可用；只有 QUERY 信息（fsutil 兜底）= 降级可用
+    let fsutil_ok = !query_ok && js.is_some();
+    let verdict = if read_open {
         "ok"
-    } else if query.last_error == 1 && benign_not_1 {
+    } else if fsutil_ok {
         "gated"
     } else {
         "unavailable"
     };
     UsnDiagnosis { probes, read_open, read_error, fsutil_ok, verdict }
 }
-pub fn enum_mft(h: HANDLE, visit: &mut dyn FnMut(u64, u64, &[u16], bool)) -> Result<(), DWORD> {
+pub fn enum_mft(h: HANDLE, high_usn: u64, visit: &mut dyn FnMut(u64, u64, &[u16], bool)) -> Result<(), DWORD> {
+    // MFT_ENUM_DATA_V0 正确布局（MSDN）：{StartFileReferenceNumber:u64, LowUsn:u64, HighUsn:u64} 24 字节。
+    // HighUsn 必须取 QUERY 返回的真实 next_usn（传 0 会被内核拒为 err=1，E18 实证）；
+    // 此前误用 {start,major,minor} 16 字节布局——同样报 err=1，被误判为「USN 门禁拦截」。
     #[repr(C)]
     struct Med {
         start: u64,
-        major: DWORD,
-        minor: DWORD,
+        low_usn: u64,
+        high_usn: u64,
     }
-    let mut med = Med { start: 0, major: 2, minor: 0 };
+    let mut med = Med { start: 0, low_usn: 0, high_usn };
     let mut out = vec![0u8; 16 << 20];
     let mut returned: DWORD = 0;
-    unsafe {
-        loop {
-            let ok = DeviceIoControl(
+    loop {
+        let ok = unsafe {
+            DeviceIoControl(
                 h,
                 FSCTL_ENUM_USN_DATA,
-                &mut med as *mut Med as *mut c_void,
+                Some(&mut med as *mut Med as *mut c_void),
                 std::mem::size_of::<Med>() as DWORD,
-                out.as_mut_ptr() as *mut c_void,
+                Some(out.as_mut_ptr() as *mut c_void),
                 out.len() as DWORD,
-                &mut returned,
-                std::ptr::null_mut(),
-            );
-            if ok == 0 {
-                return Err(GetLastError());
+                Some(&mut returned),
+                None,
+            )
+        };
+        if ok.is_err() {
+            let e = last_win32_error();
+            // ERROR_HANDLE_EOF(38) = 枚举正常完成（MSDN 语义；2026-12-30 实测 699,819 条后以此收尾）
+            if e == 38 {
+                return Ok(());
             }
+            return Err(e);
+        }
             if returned <= 8 {
                 return Ok(());
             }
@@ -477,7 +479,6 @@ pub fn enum_mft(h: HANDLE, visit: &mut dyn FnMut(u64, u64, &[u16], bool)) -> Res
                 p += rec_len;
             }
             med.start = u64::from_le_bytes(out[..8].try_into().unwrap());
-        }
     }
 }
 
@@ -532,16 +533,16 @@ pub fn read_changes(h: HANDLE, js: &JournalState, max: usize) -> Result<(Vec<Cha
         DeviceIoControl(
             h,
             FSCTL_READ_USN_JOURNAL,
-            &mut rud as *mut Rud as *mut c_void,
+            Some(&mut rud as *mut Rud as *mut c_void),
             std::mem::size_of::<Rud>() as DWORD,
-            out.as_mut_ptr() as *mut c_void,
+            Some(out.as_mut_ptr() as *mut c_void),
             out.len() as DWORD,
-            &mut returned,
-            std::ptr::null_mut(),
+            Some(&mut returned),
+            None,
         )
     };
-    if ok == 0 {
-        return Err(unsafe { GetLastError() });
+    if ok.is_err() {
+        return Err(last_win32_error());
     }
     let next_usn = u64::from_le_bytes(out[..8].try_into().unwrap());
     let mut changes = Vec::new();
@@ -673,10 +674,14 @@ pub fn build_inventory(
     mut on_row: impl FnMut(WalkRow),
     on_progress: &mut dyn FnMut(usize, String),
 ) -> Result<(String, usize), String> {
-    // 路线 1：ENUM
-    if let Ok(h) = open_volume(root) {
+    // 路线 1：ENUM（HighUsn 取 QUERY 的 next_usn）。
+    // 句柄选择：ENUM 需要带读权限的卷句柄（管理员提权 open_volume）；
+    // access=0 句柄可 QUERY 但 ENUM 报 err=1（2026-12-30 E29 实测），故不回退 ro 句柄。
+    let h = open_volume(root);
+    if let Ok(h) = h {
+        let high_usn = query_journal(h, root).map(|s| s.next_usn).unwrap_or(0);
         let mut n = 0usize;
-        let r = enum_mft(h, &mut |frn, parent, name, is_dir| {
+        let r = enum_mft(h, high_usn, &mut |frn, parent, name, is_dir| {
             let s: String = String::from_utf16_lossy(name);
             // ENUM 路线无完整路径（父链在建库后才可重建），按名称规则过滤；
             // 路径规则由上层回调判（重建后一次性剔除代价大，可接受）

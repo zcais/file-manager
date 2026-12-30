@@ -17,7 +17,6 @@ fn main() {
             p.last_error
         );
     }
-    println!("  READ(46) 直调   {}  err={}", if d.read_open { "通过" } else { "失败" }, d.read_error);
     println!("  fsutil 兜底     {}", if d.fsutil_ok { "可用" } else { "未用到/不可用" });
     println!("verdict = {}", d.verdict);
 }

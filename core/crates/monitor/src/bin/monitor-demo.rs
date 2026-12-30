@@ -38,14 +38,17 @@ fn main() {
     let mut frn_map: HashMap<u64, (u64, String, bool)> = HashMap::new();
     let h_admin = monitor::open_volume(root).ok();
     let n = match h_admin {
-        Some(ha) => match monitor::enum_mft(ha, &mut |frn, parent, name, is_dir| {
-            if frn_map.len() < 5_000_000 {
-                frn_map.insert(frn, (parent, String::from_utf16_lossy(name), is_dir));
+        Some(ha) => {
+            let high = monitor::query_journal(ha, root).map(|s| s.next_usn).unwrap_or(0);
+            match monitor::enum_mft(ha, high, &mut |frn, parent, name, is_dir| {
+                if frn_map.len() < 5_000_000 {
+                    frn_map.insert(frn, (parent, String::from_utf16_lossy(name), is_dir));
+                }
+            }) {
+                Ok(_) => frn_map.len(),
+                Err(_) => 0,
             }
-        }) {
-            Ok(_) => frn_map.len(),
-            Err(_) => 0,
-        },
+        }
         None => 0,
     };
     if n > 0 {
