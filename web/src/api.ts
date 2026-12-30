@@ -47,7 +47,106 @@ export const api = {
     invoke<{ frn: string; name: string }[]>("resolve_path_chain", { path }),
   status: () => invoke<IndexStatus>("index_status"),
   rebuild: () => invoke<string>("rebuild_index"),
+  // ---- 版本管理（T6）----
+  versionListSnapshots: () => invoke<SnapshotInfo[]>("version_list_snapshots"),
+  versionListFiles: (limit = 200) =>
+    invoke<FileGroup[]>("version_list_files", { limit }),
+  versionFileHistory: (absPath: string) =>
+    invoke<VersionInfo[]>("version_file_history", { absPath }),
+  versionSnapshotNow: (paths: string[]) =>
+    invoke<SnapReport>("version_snapshot_now", { paths }),
+  versionRestore: (versionId: number, target: string) =>
+    invoke<string>("version_restore", { versionId, target }),
+  versionGc: (dryRun: boolean) =>
+    invoke<GcPreview>("version_gc", { dryRun }),
+  versionDiff: (v1: number, v2: number) =>
+    invoke<string[]>("version_diff", { v1, v2 }),
+  versionStats: () => invoke<VersionStats>("version_stats"),
+  versionSetManagedDirs: (dirs: string[]) =>
+    invoke<number>("version_set_managed_dirs", { dirs }),
+  revealInExplorer: (path: string) => invoke<void>("reveal_in_explorer", { path }),
+  openPath: (path: string) => invoke<void>("open_path", { path }),
+  deleteToTrash: (path: string) => invoke<void>("delete_to_trash", { path }),
+  renamePath: (path: string, newName: string) => invoke<string>("rename_path", { path, newName }),
+  dedupeScan: (roots: string[]) => invoke<DupGroupDto[]>("dedupe_scan", { roots }),
+  dedupeLinkGroup: (keep: DupPathDto, dups: DupPathDto[]) =>
+    invoke<{ linked: string[]; failed: [string, string][] }>("dedupe_link_group", { keep, dups }),
+  usnDiagnose: () => invoke<UsnDiagnosis>("usn_diagnose"),
+}
+
+export interface UsnProbe {
+  name: string;
+  ok: boolean;
+  last_error: number;
+}
+export interface UsnDiagnosis {
+  probes: UsnProbe[];
+  read_open: boolean;
+  read_error: number;
+  fsutil_ok: boolean;
+  verdict: "ok" | "gated" | "unavailable";
 };
+
+export interface DupPathDto {
+  path: string;
+  size: number;
+  mtime: number;
+}
+export interface DupGroupDto {
+  hash: string;
+  size: number;
+  waste_bytes: number;
+  paths: DupPathDto[];
+}
+
+export interface SnapshotInfo {
+  id: number;
+  taken_at: number;
+  trigger: string; // manual / auto / restore-before
+  file_count: number;
+  total_bytes: number;
+  skipped: number;
+}
+export interface VersionInfo {
+  id: number;
+  snapshot_id: number;
+  taken_at: number;
+  trigger: string;
+  rel_path: string;
+  abs_path: string;
+  frn: number | null;
+  size: number;
+  mtime: number;
+  blob_hash: string;
+}
+export interface FileGroup {
+  abs_path: string;
+  version_count: number;
+  latest_at: number;
+  latest_size: number;
+  latest_hash: string;
+}
+export interface SnapReport {
+  snapshot_id: number;
+  captured: number;
+  skipped: number;
+  new_blobs: number;
+  reused_blobs: number;
+  total_bytes: number;
+  seconds: number;
+}
+export interface GcPreview {
+  candidates: number;
+  reclaim_bytes: number;
+  trash_expired: number;
+}
+export interface VersionStats {
+  snapshots: number;
+  blobs: number;
+  bytes: number;
+  root: string;
+  managed_dirs: string[];
+}
 
 export interface RebuildProgress {
   count: number;
@@ -74,4 +173,6 @@ export const events = {
     listen<string>("fs://rebuild-error", (e) => cb(e.payload)),
   onRebuildBusy: (cb: (busy: boolean) => void): Promise<UnlistenFn> =>
     listen<boolean>("fs://rebuild-busy", (e) => cb(e.payload)),
+  onVersionAuto: (cb: (v: { snapshotId: number; captured: number; path: string }) => void): Promise<UnlistenFn> =>
+    listen<{ snapshotId: number; captured: number; path: string }>("fs://version-auto", (e) => cb(e.payload)),
 };

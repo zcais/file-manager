@@ -130,7 +130,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { Document, DocumentCopy, FolderOpened } from '@element-plus/icons-vue'
 import { api, type ChildRow } from '../api'
 
@@ -375,7 +375,7 @@ function fmtTime(unixSec: number): string {
 /* ---------- 右键菜单 ---------- */
 function onRowCtx(row: BrowseNode, _col: unknown, e: MouseEvent) {
   e.preventDefault()
-  ctx.value = { x: Math.min(e.clientX, window.innerWidth - 190), y: Math.min(e.clientY, window.innerHeight - 220), row }
+  ctx.value = { x: Math.min(e.clientX, window.innerWidth - 190), y: Math.min(e.clientY, window.innerHeight - 280), row }
 }
 function closeCtx() {
   ctx.value = null
@@ -401,31 +401,95 @@ onBeforeUnmount(() => {
 const ctxMenuItems = computed(() => {
   const row = ctx.value?.row
   if (!row) return []
+  const fullPath = currentPath() + '\\' + row.label
   return [
     {
       label: row.isDir ? '进入' : '打开',
       danger: false,
-      run: () => {
+      run: async () => {
         closeCtx()
-        if (row.isDir) enterDir(row)
-        else ElMessage.info(`打开文件：${row.label}（系统默认程序打开为 M2 功能）`)
+        if (row.isDir) {
+          enterDir(row)
+          return
+        }
+        try {
+          await api.openPath(fullPath)
+        } catch (e) {
+          ElMessage.error(String(e))
+        }
       },
     },
     {
-      label: '打开所在目录',
+      label: '在资源管理器中显示',
       danger: false,
-      run: () => {
+      run: async () => {
         closeCtx()
-        ElMessage.info(`所在目录：${currentPath()}`)
+        try {
+          await api.revealInExplorer(fullPath)
+        } catch (e) {
+          ElMessage.error(String(e))
+        }
       },
     },
     {
-      label: '复制路径',
+      label: '复制名称',
       danger: false,
       run: () => {
         closeCtx()
-        const full = currentPath() + '\\' + row.label
-        navigator.clipboard?.writeText(full).then(() => ElMessage.success('已复制：' + full)).catch(() => {})
+        navigator.clipboard?.writeText(row.label).then(() => ElMessage.success('已复制：' + row.label)).catch(() => {})
+      },
+    },
+    {
+      label: '复制完整路径',
+      danger: false,
+      run: () => {
+        closeCtx()
+        navigator.clipboard?.writeText(fullPath).then(() => ElMessage.success('已复制：' + fullPath)).catch(() => {})
+      },
+    },
+    {
+      label: '重命名',
+      danger: false,
+      run: async () => {
+        closeCtx()
+        const res = await ElMessageBox.prompt('输入新名称', `重命名：${row.label}`, {
+          confirmButtonText: '重命名',
+          cancelButtonText: '取消',
+          inputValue: row.label,
+          inputValidator: (v: string) => (v && v.trim() ? true : '名称不能为空'),
+        }).catch(() => null)
+        const newName = res?.value?.trim()
+        if (!newName || newName === row.label) return
+        try {
+          await api.renamePath(fullPath, newName)
+          ElMessage.success(`已重命名为：${newName}`)
+          await loadChildren()
+        } catch (e) {
+          ElMessage.error(String(e))
+        }
+      },
+    },
+    {
+      label: '删除（移入回收站）',
+      danger: true,
+      run: async () => {
+        closeCtx()
+        try {
+          await ElMessageBox.confirm(`确定将「${row.label}」移入回收站？`, '删除确认', {
+            confirmButtonText: '移入回收站',
+            cancelButtonText: '取消',
+            type: 'warning',
+          })
+        } catch {
+          return
+        }
+        try {
+          await api.deleteToTrash(fullPath)
+          ElMessage.success('已移入回收站：' + row.label)
+          await loadChildren()
+        } catch (e) {
+          ElMessage.error(String(e))
+        }
       },
     },
     {
@@ -434,17 +498,9 @@ const ctxMenuItems = computed(() => {
       run: () => {
         closeCtx()
         const detail = row.isDir
-          ? `${row.label}：${row.items ?? '?'} 个直接子项`
-          : `${row.label}：${fmtSize(row.size)} · ${fmtTime(row.mtime)}`
-        ElMessage.info(detail)
-      },
-    },
-    {
-      label: '删除（移入回收站）',
-      danger: true,
-      run: () => {
-        closeCtx()
-        ElMessage.warning(`删除功能将在 M2 接入回收站 API（当前不执行任何删除）`)
+          ? `类型：文件夹\n直接子项：${row.items ?? '?'}\n修改时间：${fmtTime(row.mtime)}\n路径：${fullPath}`
+          : `类型：文件\n大小：${fmtSize(row.size)}\n修改时间：${fmtTime(row.mtime)}\n路径：${fullPath}`
+        ElMessageBox.alert(detail, row.label, { confirmButtonText: '关闭' }).catch(() => {})
       },
     },
   ]

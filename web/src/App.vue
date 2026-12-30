@@ -3,26 +3,8 @@
     <!-- 顶栏：全局搜索 + 索引状态 -->
     <el-header height="52px" class="app-titlebar flex items-center gap-4">
       <div class="flex items-center gap-2 select-none">
-        <!-- 素笺品牌印章（青瓷定稿 SVG：苔绿径向渐变 + 双环细线 + 米金点缀） -->
-        <svg
-          class="seal-svg"
-          width="30"
-          height="30"
-          viewBox="0 0 40 40"
-          fill="none"
-          xmlns="http://www.w3.org/2000/svg"
-        >
-          <defs>
-            <radialGradient id="sealG" cx="35%" cy="30%" r="75%">
-              <stop offset="0" stop-color="#7a8d68" />
-              <stop offset="1" stop-color="#4b5842" />
-            </radialGradient>
-          </defs>
-          <circle cx="20" cy="20" r="19" fill="url(#sealG)" stroke="#3d4c33" stroke-width="1" />
-          <circle cx="20" cy="20" r="14.5" fill="none" stroke="#f7f4ee" stroke-width="1" opacity=".55" stroke-dasharray="2.5 2.5" />
-          <path d="M12 15.5h16M20 15.5V26M16.5 20.5h7" stroke="#f7f4ee" stroke-width="2.2" stroke-linecap="round" />
-          <circle cx="27.5" cy="26" r="1.8" fill="#e8d9a0" />
-        </svg>
+        <!-- 品牌 logo（与任务栏/安装包图标同源：D 稿墨底） -->
+        <img src="/logo.png" class="rounded-lg" width="30" height="30" alt="文件管理系统" />
         <span class="serif-title text-[18px]">文件管理系统</span>
         <!-- 侧栏收缩开关（批注#1：移至标题后面） -->
         <el-button data-zid="z69ngxi" :icon="collapsed ? Expand : Fold" text title="收起/展开侧栏" @click="collapsed = !collapsed" />
@@ -33,13 +15,8 @@
         placeholder="全盘搜索：报告 2024 ext:pdf（支持多关键词 / 通配符 / size: dm: 语法）"
         clearable
         :prefix-icon="Search"
-        @input="onSearchInput"
         @focus="switchTab('search')"
-      >
-        <template #append>
-          <span class="text-xs text-gray-400">{{ searchPerf }}</span>
-        </template>
-      </el-input>
+      />
       <div class="ml-auto flex items-center gap-3 text-xs opacity-80">
         <span class="flex items-center gap-1">
           <span class="inline-block w-2 h-2 rounded-full bg-[color:var(--paper)]"></span>
@@ -96,6 +73,7 @@
         class="paper-slide-in"
         :file="selectedFile"
         @close="selectedFile = null"
+        @deleted="onFileDeleted"
       />
     </el-container>
 
@@ -122,8 +100,7 @@ import { mockSearch, volumes, type FileHit } from './mock/data'
 
 const activeTab = ref('search')
 const collapsed = ref(false)
-const searchQuery = ref('报告 ext:pdf')
-const searchPerf = ref('18ms')
+const searchQuery = ref('')
 const taskRunning = ref(0)
 const selectedFile = ref<FileHit | null>(null)
 
@@ -204,11 +181,6 @@ function onPageLeft() {
   switching.value = false
 }
 
-function onSearchInput() {
-  // 模拟内存索引即输即搜：真实系统 <50ms/键
-  searchPerf.value = `${12 + Math.floor(Math.random() * 20)}ms`
-}
-
 function onLocateFile(f: FileHit) {
   selectedFile.value = f
   switchTab('search')
@@ -218,6 +190,10 @@ function onLocateFile(f: FileHit) {
 
 function onSelectFile(e: Event) {
   selectedFile.value = (e as CustomEvent<FileHit>).detail
+}
+
+function onFileDeleted() {
+  selectedFile.value = null
 }
 
 onMounted(() => document.addEventListener('prototype-select-file', onSelectFile))

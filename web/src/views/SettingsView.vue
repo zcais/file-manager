@@ -58,21 +58,78 @@
       <div class="space-y-4">
         <div class="flex items-center gap-3">
           <span class="w-44 text-sm">快照库位置</span>
-          <el-input size="small" class="!w-72" model-value="D:\\FileManagerStore\\blobs" />
-          <el-button size="small">更改</el-button>
+          <el-input size="small" class="!w-72" :model-value="versionStats.root || ''" readonly />
+          <span class="text-xs text-gray-400 num-tab">{{ versionStats.blobs ?? '-' }} blob / {{ fmtBytes(versionStats.bytes ?? 0) }}</span>
         </div>
-        <div class="flex items-center gap-3">
-          <span class="w-44 text-sm">受管目录（自动快照）</span>
-          <div class="flex flex-wrap gap-1">
-            <el-tag size="small" type="success" effect="plain">微信接收目录（默认）</el-tag>
-            <el-tag size="small" closable>D:\\工作\\产品</el-tag>
-            <el-button size="small" text :icon="Plus">添加</el-button>
+        <div class="flex items-start gap-3">
+          <span class="w-44 text-sm pt-1">受管目录（自动快照）</span>
+          <div class="flex flex-wrap gap-1 items-center">
+            <template v-if="managedDirs.length">
+              <el-tag v-for="d in managedDirs" :key="d" size="small" closable effect="plain" @close="removeManagedDir(d)">{{ d }}</el-tag>
+            </template>
+            <span v-else class="text-xs text-gray-400">未配置（自动快照关闭）</span>
+            <el-input
+              v-if="addingDir"
+              ref="dirInput"
+              v-model="newDir"
+              size="small"
+              class="!w-56"
+              placeholder="如 D:\工作\产品（可省盘符）"
+              @keyup.enter="addManagedDir"
+              @blur="addManagedDir"
+            />
+            <el-button size="small" text :icon="Plus" @click="startAddDir">添加</el-button>
           </div>
         </div>
         <div class="flex items-center gap-3">
           <span class="w-44 text-sm">库容量告警阈值</span>
           <el-slider v-model="quota" class="!w-56" :max="50" show-input input-size="small" />
           <span class="text-xs text-gray-400">% 所在盘容量</span>
+        </div>
+      </div>
+    </el-card>
+
+    <el-card shadow="never" class="mb-4">
+      <template #header>
+        <div class="flex items-center gap-2">
+          <span class="serif-title text-[14px]">USN 环境诊断<span class="fr-tag">FR-16</span></span>
+          <el-button class="ml-auto" size="small" :loading="diagLoading" @click="runDiag">运行诊断</el-button>
+        </div>
+      </template>
+      <div v-if="!diag" class="text-xs text-gray-400 leading-6">
+        检测当前环境的 USN 能力：全量建库通道（MFT 枚举）、增量监听通道（USN 读取）与降级链路可用性。
+        部分安全软件或系统策略会定向拦截 USN 系统调用——本诊断逐个 FSCTL 探测并给出判定。
+      </div>
+      <div v-else class="space-y-3">
+        <el-alert
+          :type="diag.verdict === 'ok' ? 'success' : diag.verdict === 'gated' ? 'warning' : 'error'"
+          :closable="false"
+          show-icon
+          :title="diagTitle"
+          :description="diagDesc"
+        />
+        <div class="grid grid-cols-2 gap-x-6 gap-y-1.5">
+          <div v-for="p in diag.probes" :key="p.name" class="flex items-center gap-2 text-xs">
+            <span class="inline-block w-1.5 h-1.5 rounded-full" :class="p.ok ? 'bg-[color:var(--moss-500)]' : 'bg-[color:var(--warn)]'"></span>
+            <span class="text-[color:var(--ink-2)]">{{ p.name }}</span>
+            <span class="ml-auto num-tab" :class="p.ok ? 'text-[color:var(--moss-600)]' : 'text-gray-400'">
+              {{ p.ok ? '通过' : `err=${p.last_error}` }}
+            </span>
+          </div>
+          <div class="flex items-center gap-2 text-xs">
+            <span class="inline-block w-1.5 h-1.5 rounded-full" :class="diag.read_open ? 'bg-[color:var(--moss-500)]' : 'bg-[color:var(--warn)]'"></span>
+            <span class="text-[color:var(--ink-2)]">增量读取（READ 直调）</span>
+            <span class="ml-auto num-tab" :class="diag.read_open ? 'text-[color:var(--moss-600)]' : 'text-gray-400'">
+              {{ diag.read_open ? '通过' : `err=${diag.read_error}` }}
+            </span>
+          </div>
+          <div class="flex items-center gap-2 text-xs">
+            <span class="inline-block w-1.5 h-1.5 rounded-full" :class="diag.fsutil_ok ? 'bg-[color:var(--moss-500)]' : 'bg-[color:var(--warn)]'"></span>
+            <span class="text-[color:var(--ink-2)]">降级通道（fsutil）</span>
+            <span class="ml-auto num-tab" :class="diag.fsutil_ok ? 'text-[color:var(--moss-600)]' : 'text-gray-400'">
+              {{ diag.fsutil_ok ? '可用' : '不可用' }}
+            </span>
+          </div>
         </div>
       </div>
     </el-card>
@@ -88,7 +145,7 @@
 </template>
 
 <script setup lang="ts">
-import { inject, ref, type Ref } from 'vue'
+import { computed, inject, ref, type Ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Plus } from '@element-plus/icons-vue'
 import { api } from '../api'
@@ -119,6 +176,90 @@ async function rebuild() {
     buildState.value.busy = true
   } catch (e) {
     ElMessage.warning(String(e))
+  }
+}
+
+/* ---------- 版本库（T6）：受管目录真实配置 + 快照库统计 ---------- */
+import { onMounted, nextTick } from 'vue'
+import type { VersionStats } from '../api'
+const versionStats = ref<Partial<VersionStats>>({})
+const managedDirs = ref<string[]>([])
+const addingDir = ref(false)
+const newDir = ref('')
+const dirInput = ref()
+
+onMounted(async () => {
+  try {
+    const st = await api.versionStats()
+    versionStats.value = st
+    // 受管目录：后端（FM_MANAGED_DIRS）为初值，localStorage 叠加用户改动
+    const saved = localStorage.getItem('fm.managed_dirs')
+    managedDirs.value = saved ? JSON.parse(saved) : st.managed_dirs ?? []
+  } catch { /* 快照库未就绪：保持空态 */ }
+})
+
+function persistManaged() {
+  localStorage.setItem('fm.managed_dirs', JSON.stringify(managedDirs.value))
+  api.versionSetManagedDirs(managedDirs.value).catch((e) => ElMessage.warning(String(e)))
+}
+
+function startAddDir() {
+  addingDir.value = true
+  nextTick(() => dirInput.value?.focus?.())
+}
+
+function addManagedDir() {
+  const d = newDir.value.trim()
+  if (!d) {
+    addingDir.value = false
+    return
+  }
+  if (!managedDirs.value.includes(d)) managedDirs.value.push(d)
+  newDir.value = ''
+  addingDir.value = false
+  persistManaged()
+  ElMessage.success('受管目录已更新（即时生效）')
+}
+
+function removeManagedDir(d: string) {
+  managedDirs.value = managedDirs.value.filter((x) => x !== d)
+  persistManaged()
+}
+
+function fmtBytes(n: number): string {
+  if (!n) return '0 B'
+  if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`
+  if (n < 1073741824) return `${(n / 1048576).toFixed(1)} MB`
+  return `${(n / 1073741824).toFixed(2)} GB`
+}
+
+/* ---------- USN 环境诊断（FR-16）---------- */
+import type { UsnDiagnosis } from '../api'
+const diag = ref<UsnDiagnosis | null>(null)
+const diagLoading = ref(false)
+
+const diagTitle = computed(() => {
+  if (!diag.value) return ''
+  if (diag.value.verdict === 'ok') return '环境正常：USN 全通道可用'
+  if (diag.value.verdict === 'gated') return '环境受限：USN 被定向拦截，增量监听已自动降级（功能完整可用）'
+  return 'USN 不可用：全量建库将走目录遍历降级，增量监听不可用'
+})
+const diagDesc = computed(() => {
+  if (!diag.value) return ''
+  if (diag.value.verdict === 'ok') return 'MFT 枚举与 USN 查询/读取均正常，索引与实时监听以最优路径运行。'
+  if (diag.value.verdict === 'gated')
+    return '指纹：良性 FSCTL 通过而 USN 系（36/44）报 err=1 —— 系统「USN 门禁」定向拦截。增量监听已自动切换到 fsutil 查询 + USN 直读链路（非管理员可用），全量建库走 MFT 枚举或目录遍历降级，功能不受影响。'
+  return '所有 USN 通道均失败。请检查磁盘 USN Journal 是否被禁用（fsutil usn queryjournal D:），或以管理员运行一次建库。'
+})
+
+async function runDiag() {
+  diagLoading.value = true
+  try {
+    diag.value = await api.usnDiagnose()
+  } catch (e) {
+    ElMessage.error(String(e))
+  } finally {
+    diagLoading.value = false
   }
 }
 </script>
