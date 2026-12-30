@@ -11,8 +11,18 @@
       </span>
     </div>
 
+    <!-- FR-13 批量操作工具条 -->
+    <div class="flex items-center gap-2">
+      <el-button size="small" :disabled="!selected.length || batchRunning" type="danger" plain @click="batchDelete">
+        批量删除（{{ selected.length }}）
+      </el-button>
+      <el-button size="small" :disabled="!filteredRows.length" @click="exportCsv">导出 CSV</el-button>
+      <span v-if="batchRunning" class="text-xs text-[color:var(--warn)]">批量删除进行中…</span>
+    </div>
+
     <!-- 结果表：文件名/路径/大小/类型/修改时间（FRN 为内部标识不再占用列） -->
-    <el-table v-loading="loading" :data="filteredRows" size="small" class="flex-1 search-table" highlight-current-row @row-click="onRow" @row-contextmenu="onRowCtx" @contextmenu.prevent>
+    <el-table v-loading="loading" :data="filteredRows" size="small" class="flex-1 search-table" highlight-current-row @selection-change="onSelChange" @row-click="onRow" @row-contextmenu="onRowCtx" @contextmenu.prevent>
+      <el-table-column type="selection" width="36" />
       <el-table-column label="文件名" min-width="280" sortable :sort-method="byName">
         <template #default="{ row }">
           <div class="flex items-center gap-2">
@@ -71,13 +81,79 @@
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { Document, FolderOpened } from '@element-plus/icons-vue'
 import { api, events, type FsChange, type Hit } from '../api'
 
 const props = defineProps<{ query: string }>()
 
 const extFilter = ref('')
+// FR-13 批量操作
+const selected = ref<Hit[]>([])
+const batchRunning = ref(false)
+function onSelChange(rows: Hit[]) {
+  selected.value = rows
+}
+async function batchDelete() {
+  if (!selected.value.length || batchRunning.value) return
+  const paths = selected.value.map((r) => r.path).filter(Boolean) as string[]
+  if (!paths.length) {
+    ElMessage.warning('选中项缺少路径（索引未就绪），无法删除')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      `确定将选中的 ${paths.length} 项移入回收站？\n（目录将连同其内容一起删除）`,
+      '批量删除确认',
+      { confirmButtonText: `移入回收站（${paths.length} 项）`, cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  batchRunning.value = true
+  let ok = 0
+  let fail = 0
+  try {
+    for (const r of [...selected.value]) {
+      if (!r.path) continue
+      try {
+        await api.deleteToTrash(r.path, r.frn, r.is_dir)
+        ok++
+        rows.value = rows.value.filter((x) => x.frn !== r.frn)
+      } catch {
+        fail++
+      }
+      total.value = Math.max(0, total.value - 1)
+    }
+    if (fail) ElMessage.warning(`完成：${ok} 成功 / ${fail} 失败`)
+    else ElMessage.success(`已移入回收站 ${ok} 项`)
+  } finally {
+    batchRunning.value = false
+    selected.value = []
+  }
+}
+function exportCsv() {
+  const data = filteredRows.value
+  if (!data.length) {
+    ElMessage.warning('当前无结果可导出')
+    return
+  }
+  const head = 'name,path,size,mtime,is_dir\n'
+  const body = data
+    .map((r) => {
+      const path = r.path ? '"' + r.path.replace(/"/g, '""') + '"' : '""'
+      return `"${r.name.replace(/"/g, '""')}",${path},${r.size ?? 0},${r.mtime ?? 0},${r.is_dir ? 1 : 0}`
+    })
+    .join('\n')
+  // BOM：Excel 直接打开不乱码
+  const blob = new Blob(['\ufeff' + head + body], { type: 'text/csv;charset=utf-8' })
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(blob)
+  a.download = `search-export-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-')}.csv`
+  a.click()
+  URL.revokeObjectURL(a.href)
+  ElMessage.success(`已导出 ${data.length} 行`)
+}
 const rows = ref<Hit[]>([])
 const total = ref(0)
 const loading = ref(false)
