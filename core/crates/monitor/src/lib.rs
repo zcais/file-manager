@@ -186,16 +186,22 @@ pub fn enable_manage_volume_privilege() -> Result<(), DWORD> {
 
     #[repr(C)]
     #[allow(non_snake_case)]
+    struct Luid {
+        LowPart: u32,
+        HighPart: i32,
+    }
+    #[repr(C)]
+    #[allow(non_snake_case)]
     struct TokPrivOneLuid {
         PrivilegeCount: u32,
-        Luid: u64,
+        Luid: Luid,
         Attributes: u32,
     }
 
     #[link(name = "advapi32")]
     extern "system" {
         fn OpenProcessToken(proc_handle: isize, desired: u32, tok: *mut isize) -> i32;
-        fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut u64) -> i32;
+        fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut Luid) -> i32;
         fn AdjustTokenPrivileges(
             tok: isize,
             disable_all: i32,
@@ -213,7 +219,7 @@ pub fn enable_manage_volume_privilege() -> Result<(), DWORD> {
             return Err(GetLastError());
         }
         let name = to_wide("SeManageVolumePrivilege");
-        let mut luid: u64 = 0;
+        let mut luid = Luid { LowPart: 0, HighPart: 0 };
         if LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) == 0 {
             let e = GetLastError();
             CloseHandle(tok as *mut core::ffi::c_void);
@@ -361,7 +367,8 @@ pub fn diagnose_usn(root: &str) -> UsnDiagnosis {
     // CTL_CODE(DeviceType=9, func, METHOD_BUFFERED, FILE_ANY_ACCESS)
     let code = |func: DWORD| -> DWORD { (0x0000_0009 << 16) | (func << 2) };
     let probe = |name: &'static str, func: DWORD, inbuf: *mut c_void, inlen: DWORD| -> UsnProbe {
-        let h = match open_volume_ro(root) {
+        // 探针句柄：优先 GENERIC_READ（管理员；与生产 READ 路径一致），非管理员退零特权
+        let h = match open_volume(root).or_else(|_| open_volume_ro(root)) {
             Ok(h) => h,
             Err(e) => return UsnProbe { name, ok: false, last_error: e },
         };
@@ -394,24 +401,15 @@ pub fn diagnose_usn(root: &str) -> UsnDiagnosis {
     let mut read_open = false;
     let mut read_error = 0u32;
     let mut fsutil_ok = false;
-    if let Ok(h) = open_volume_ro(root) {
+    if let Ok(h) = open_volume(root).or_else(|_| open_volume_ro(root)) {
         match query_journal(h, root) {
             Ok(js) => {
                 // QUERY 被拦但 query_journal 仍返回 Ok = fsutil 兜底通道生效
                 fsutil_ok = !query.ok;
-                // 立即返回的 READ 探测：bytes_to_wait_for=0, timeout=0
-                let mut rud = [0u8; 32];
-                rud[0..8].copy_from_slice(&js.next_usn.to_le_bytes());
-                rud[8..12].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-                let mut out = [0u8; 4096];
-                let mut ret: DWORD = 0;
-                let ok = unsafe {
-                    DeviceIoControl(h, FSCTL_READ_USN_JOURNAL, rud.as_mut_ptr() as *mut c_void, rud.len() as DWORD, out.as_mut_ptr() as *mut c_void, out.len() as DWORD, &mut ret, std::ptr::null_mut())
-                };
-                if ok != 0 {
-                    read_open = true;
-                } else {
-                    read_error = unsafe { GetLastError() };
+                // READ 探测直走生产 read_changes（bytes_to_wait=0 非阻塞探测）——测线上真实链路
+                match read_changes(h, &js, 1) {
+                    Ok(_) => read_open = true,
+                    Err(e) => read_error = e,
                 }
             }
             Err(_e) => {}
