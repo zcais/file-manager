@@ -160,7 +160,7 @@ type BrowseNode = {
 }
 
 /* ---------- 卷与目录导航 ---------- */
-const currentFrn = ref('0') // '0' = 卷根
+const currentFrn = ref('0:0') // '0:0' = 默认卷（D:）卷根
 const volumeRoot = ref('D:')
 const rows = ref<BrowseNode[]>([])
 const loading = ref(false)
@@ -199,19 +199,14 @@ const itemCount = computed(() => `${filteredRows.value.length} 项`)
 
 /* ---------- 目录树：盘符节点 + 懒加载子目录 ---------- */
 type TreeNode = { label: string; frn: string; path: string; leaf?: boolean; children?: TreeNode[] }
+// 多卷：卷根 frn = "vol:0"（vol_id 由后端注册表分配：D:=0、C:=1、E:=2 依启动顺序）
 const tree = ref<TreeNode[]>([
-  { label: 'C:（系统）', frn: '-1', path: 'C:\\', leaf: false },
-  { label: 'D:（工作盘）', frn: '0', path: 'D:\\', leaf: false },
-  { label: 'E:（资料盘）', frn: '-1', path: 'E:\\', leaf: false },
+  { label: 'C:（系统）', frn: '1:0', path: 'C:\\', leaf: false },
+  { label: 'D:（工作盘）', frn: '0:0', path: 'D:\\', leaf: false },
+  { label: 'E:（资料盘）', frn: '2:0', path: 'E:\\', leaf: false },
 ])
 
 function loadTreeNode(node: TreeNode, resolve: (children: TreeNode[]) => void) {
-  // 仅当前索引卷（D:）有数据；其余盘符提示未索引
-  if (node.frn === '-1') {
-    ElMessage.info(`${node.label} 未建索引（当前仅 D: 卷已索引）`)
-    resolve([])
-    return
-  }
   api
     .listChildren(node.frn)
     .then((list) =>
@@ -226,13 +221,15 @@ function loadTreeNode(node: TreeNode, resolve: (children: TreeNode[]) => void) {
           })),
       ),
     )
-    .catch(() => resolve([]))
+    .catch(() => {
+      // 未注册/未建库的卷：静默空态（设置页可看各卷状态）
+      resolve([])
+    })
 }
 
 function onTreeNode(node: TreeNode) {
-  if (node.frn === '-1') return
   currentFrn.value = node.frn
-  if (node.frn === '0') {
+  if (node.frn.endsWith(':0')) {
     segments.value = []
   } else {
     // 用完整路径回溯整链（与 openPath 一致）：否则面包屑只剩叶级，D:\docs 会显示成 D:\
@@ -259,7 +256,7 @@ const segments = ref<{ frn: string; label: string }[]>([])
 function goToRoot() {
   crumbMenu.value = null
   segments.value = []
-  currentFrn.value = '0' // 卷根（字符串；数字 0 会被 Rust String 反序列化拒绝）
+  currentFrn.value = volumeRoot.value.startsWith('C') ? '1:0' : volumeRoot.value.startsWith('E') ? '2:0' : '0:0'
   pathInput.value = volumeRoot.value + '\\'
   loadChildren()
 }
@@ -285,7 +282,7 @@ async function openCrumbMenu(i: number, e: MouseEvent) {
     return
   }
   // i = -1 表示卷根（segments 为空时）：子文件夹即卷根直接子项
-  const parentFrn = i < 0 ? '0' : segments.value[i].frn
+  const parentFrn = i < 0 ? (volumeRoot.value.startsWith('C') ? '1:0' : volumeRoot.value.startsWith('E') ? '2:0' : '0:0') : segments.value[i].frn
   const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
   crumbMenu.value = { level: i, x: rect.left, y: rect.bottom + 4, items: [] } // 先出壳，数据到了填充
   try {
@@ -339,8 +336,8 @@ async function openPath() {
     }
     const last = chain[chain.length - 1]
     currentFrn.value = last.frn
-    // 卷根（frn='0'）清空链；否则整链填充（含每一级，面包屑完整可回跳）
-    segments.value = chain.filter((c) => c.frn !== '0').map((c) => ({ frn: c.frn, label: c.name }))
+    // 卷根（frn 以 ':0' 结尾）清空链；否则整链填充（含每一级，面包屑完整可回跳）
+    segments.value = chain.filter((c) => !c.frn.endsWith(':0')).map((c) => ({ frn: c.frn, label: c.name }))
     volumeRoot.value = (p.split(/[\\/]/)[0] || 'D:').toUpperCase()
     pathInput.value = currentPath()
     await loadChildren()

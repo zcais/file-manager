@@ -21,17 +21,29 @@ use tauri::{AppHandle, Emitter, Manager, State};
 struct Entry {
     frn: u64,
     parent: u64,
+    vol: u8, // 多卷：卷 ID（frn_key = vol<<56 | frn，跨卷不冲突）
     #[serde(skip_serializing)]
     name_off: u32,
     name_len: u16,
     is_dir: bool,
 }
 
+/// 复合键：卷 ID 占高 8 位（0xC0 vol_id 映射），低 56 位 FRN——两卷同 FRN 不冲突
+fn frn_key(vol: u8, frn: u64) -> u64 {
+    ((vol as u64) << 56) | (frn & 0x00FF_FFFF_FFFF_FFFF)
+}
+fn key_vol(key: u64) -> u8 {
+    (key >> 56) as u8
+}
+fn key_frn(key: u64) -> u64 {
+    key & 0x00FF_FFFF_FFFF_FFFF
+}
+
 struct MemoryIndex {
     names: Vec<u8>,
     starts: Vec<u32>, // starts[i] = 第 i 个名字起始偏移（+末尾哨兵）
     entries: Vec<Entry>,
-    frn_idx: Vec<(u64, u32)>, // 排序数组 + 二分
+    frn_idx: Vec<(u64, u32)>, // 排序数组 + 二分（键=frn_key）
 }
 
 impl Default for MemoryIndex {
@@ -50,7 +62,7 @@ impl MemoryIndex {
         }
     }
 
-    fn add(&mut self, frn: u64, parent: u64, name: &[u16], is_dir: bool) {
+    fn add(&mut self, vol: u8, frn: u64, parent: u64, name: &[u16], is_dir: bool) {
         let off = self.names.len() as u32;
         for &c in name {
             let mut buf = [0u8; 4];
@@ -67,11 +79,12 @@ impl MemoryIndex {
         self.entries.push(Entry {
             frn,
             parent,
+            vol,
             name_off: start_idx as u32, // name_off = starts 数组下标（不是字节偏移！）
             name_len: (self.names.len() as u32 - off) as u16,
             is_dir,
         });
-        self.frn_idx.push((frn, idx));
+        self.frn_idx.push((frn_key(vol, frn), idx));
     }
 
     fn finalize(&mut self) {
@@ -82,8 +95,9 @@ impl MemoryIndex {
 
     /// FR-09 删除同步：墓碑标记（frn=u64::MAX 使二分失效即不可检索）。
     /// arena 空间不回收（重构时统一压实）；子树由调用方递归处理
-    fn remove(&mut self, frn: u64) {
-        if let Ok(i) = self.frn_idx.binary_search_by_key(&frn, |e| e.0) {
+    fn remove(&mut self, vol: u8, frn: u64) {
+        let key = frn_key(vol, frn);
+        if let Ok(i) = self.frn_idx.binary_search_by_key(&key, |e| e.0) {
             let e_idx = self.frn_idx[i].1 as usize;
             self.entries[e_idx].frn = u64::MAX;
             self.frn_idx.remove(i);
@@ -91,9 +105,10 @@ impl MemoryIndex {
     }
 
     /// FR-09 重命名同步：重写 arena 内名字（原地，新名 ≤ 旧名 UTF-8 长度时零迁移；
-    /// 更长则整表重建代价大——改名低频，接受近似：写不满时退化为 remove+add 由调用方处理）
-    fn rename(&mut self, frn: u64, new_name: &[u16]) {
-        let Some(i) = self.frn_idx.binary_search_by_key(&frn, |e| e.0).ok() else {
+    /// 更长则追加新段改指向，旧空间留待压实）
+    fn rename(&mut self, vol: u8, frn: u64, new_name: &[u16]) {
+        let key = frn_key(vol, frn);
+        let Ok(i) = self.frn_idx.binary_search_by_key(&key, |e| e.0) else {
             return;
         };
         let e_idx = self.frn_idx[i].1 as usize;
@@ -144,22 +159,21 @@ impl MemoryIndex {
         std::str::from_utf8(&self.names[s..e_]).unwrap_or("")
     }
 
-    fn find_by_frn(&self, frn: u64) -> Option<&Entry> {
+    fn find_by_frn(&self, key: u64) -> Option<&Entry> {
         self.frn_idx
-            .binary_search_by_key(&frn, |e| e.0)
+            .binary_search_by_key(&key, |e| e.0)
             .ok()
             .map(|i| &self.entries[self.frn_idx[i].1 as usize])
     }
 
     /// FRN → 完整路径（父链回溯 + 迭代）。
     /// 终止条件：parent==自身（MFT 根）或 parent==0/5（卷根，遍历路线根不入索引）。
-    /// 终止时当前节点必须先入 parts——它是顶层目录名；
-    /// 曾经直接 break 丢掉这一层，导致检索路径 D:\两单\惠民 显示成 D:\惠民（2027-01 修复）
-    fn path_of(&self, frn: u64) -> Option<String> {
+    /// 全程在 frn_key 空间内（同卷父链，卷位不变）
+    fn path_of(&self, vol: u8, frn: u64) -> Option<String> {
         let mut parts = Vec::new();
         let mut cur = frn;
         for _ in 0..64 {
-            let e = self.find_by_frn(cur)?;
+            let e = self.find_by_frn(frn_key(vol, cur))?;
             let at_root = e.parent == cur || e.parent == 0 || e.parent == 5;
             parts.push(self.name_of(e).to_string());
             if at_root {
@@ -197,8 +211,9 @@ impl MemoryIndex {
                 total.fetch_add(1, Ordering::Relaxed);
                 if quota.fetch_sub(1, Ordering::Relaxed) > 0 {
                     hits.lock().unwrap().push(Hit {
-                        frn: e.frn.to_string(),
-                        parent: e.parent.to_string(),
+                        // 前端卷标识：卷字母直接内嵌（多卷后由 path 前缀区分）
+                        frn: format!("{}:{}", e.vol, e.frn),
+                        parent: format!("{}:{}", e.vol, e.parent),
                         name: name.to_string(),
                         is_dir: e.is_dir,
                         path: None,
@@ -218,6 +233,9 @@ impl MemoryIndex {
 struct AppState {
     idx: RwLock<MemoryIndex>,
     store: Mutex<Option<Store>>,
+    // 多卷注册表：(vol_id, root 如 "D:", sqlite_volume_id)——vol_id 是 0..255 索引键
+    volumes: Mutex<Vec<(u8, String, i64)>>,
+    // 兼容期保留：首个卷（=默认建库卷）
     volume: Mutex<String>,
     db_path: Mutex<String>,
     // 版本管理（T6）：快照库独立于索引库——只追加，绝不被 rebuild 冲掉
@@ -270,30 +288,42 @@ struct Hit {
 
 // ---------- commands ----------
 
+/// vol_id → 卷字母解析（"0"→D: 这类映射在 AppState.volumes 注册表）
+fn vol_letter(volumes: &[(u8, String, i64)], vol: u8) -> Option<String> {
+    volumes
+        .iter()
+        .find(|(v, _, _)| *v == vol)
+        .map(|(_, root, _)| format!("{}:\\", root.trim_end_matches(['\\', ':'])))
+}
+
 #[tauri::command]
-fn search_files(
-    state: State<'_, AppState>,
-    query: String,
-    limit: Option<usize>,
-) -> Vec<Hit> {
-    let volume = state.volume.lock().unwrap().clone();
+fn search_files(state: State<'_, AppState>, query: String, limit: Option<usize>) -> Vec<Hit> {
+    let volumes = state.volumes.lock().unwrap().clone();
     let (mut hits, _total) = state.idx.read().unwrap().search(&query, limit.unwrap_or(200));
     {
         let idx = state.idx.read().unwrap();
         let guard = state.store.lock().unwrap();
         let st = guard.as_ref();
-        let prefix: String = format!("{}:\\", volume.trim_end_matches(['\\', ':']));
         for h in hits.iter_mut() {
-            // frn 已字符串化（>2^53 精度），Rust 侧 parse 回 u64 补 path/size/mtime
-            let frn = h.frn.parse::<u64>().unwrap_or(0);
+            // frn 格式 "vol:frn"（多卷复合标识，>2^53 精度安全）
+            let (vs, fs) = h.frn.split_once(':').unwrap_or(("0", "0"));
+            let vol = vs.parse::<u8>().unwrap_or(0);
+            let frn = fs.parse::<u64>().unwrap_or(0);
             h.path = idx
-                .path_of(frn)
-                .map(|p| prefix.clone() + &p);
+                .path_of(vol, frn)
+                .or_else(|| vol_letter(&volumes, vol).map(|_| String::new()))
+                .map(|p| {
+                    let prefix = vol_letter(&volumes, vol).unwrap_or_default();
+                    format!("{prefix}{p}")
+                });
             // size/mtime 从 SQLite 补（200 行 × 主键查询，毫秒级）
             if let Some(st) = st {
-                if let Ok(Some(row)) = st.get(frn) {
-                    h.size = row.size;
-                    h.mtime = row.mtime;
+                let vid = volumes.iter().find(|(v, _, _)| *v == vol).map(|(_, _, id)| *id);
+                if let Some(vid) = vid {
+                    if let Ok(Some(row)) = st.get(vid, frn) {
+                        h.size = row.size;
+                        h.mtime = row.mtime;
+                    }
                 }
             }
         }
@@ -314,17 +344,35 @@ struct ChildRow {
     items: Option<i64>, // 目录直接子项数（文件为 None）
 }
 
+/// 解析 "vol:frn" 复合标识 → (vol_id, sqlite_vid, frn)
+fn parse_vol_frn(state: &State<'_, AppState>, s: &str) -> Result<(u8, i64, u64), String> {
+    let (vs, fs) = s
+        .split_once(':')
+        .ok_or_else(|| format!("FRN 格式应为 vol:frn：{s}"))?;
+    let vol = vs.parse::<u8>().map_err(|_| format!("非法卷号：{s}"))?;
+    let frn = fs.parse::<u64>().map_err(|_| format!("非法 FRN：{s}"))?;
+    let vid = state
+        .volumes
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(v, _, _)| *v == vol)
+        .map(|(_, _, id)| *id)
+        .ok_or_else(|| format!("卷 {vol} 未注册"))?;
+    Ok((vol, vid, frn))
+}
+
 #[tauri::command]
 fn list_children(state: State<'_, AppState>, parent_frn: String) -> Result<Vec<ChildRow>, String> {
-    let pf = parent_frn.parse::<u64>().map_err(|_| format!("非法 FRN：{parent_frn}"))?;
+    let (_vol, vid, pf) = parse_vol_frn(&state, &parent_frn)?;
     let guard = state.store.lock().unwrap();
     let st = guard.as_ref().ok_or("索引库未就绪")?;
-    st.list_children_counts(pf)
+    st.list_children_counts(vid, pf)
         .map(|rows| {
             rows.into_iter()
                 .map(|(r, cnt)| ChildRow {
-                    frn: r.frn.to_string(),
-                    parent: r.parent_frn.to_string(),
+                    frn: format!("{}:{}", _vol, r.frn),
+                    parent: format!("{}:{}", _vol, r.parent_frn),
                     name: r.name,
                     is_dir: r.is_dir,
                     size: r.size,
@@ -337,26 +385,37 @@ fn list_children(state: State<'_, AppState>, parent_frn: String) -> Result<Vec<C
 }
 
 #[tauri::command]
-fn path_of(state: State<'_, AppState>, frn: String) -> Result<String, String> {    let f = frn.parse::<u64>().map_err(|_| format!("非法 FRN：{frn}"))?;
-    let volume = state.volume.lock().unwrap().clone();
-    let prefix = format!("{}:", volume.trim_end_matches(['\\', ':']));
+fn path_of(state: State<'_, AppState>, frn: String) -> Result<String, String> {
+    let (vol, _vid, f) = parse_vol_frn(&state, &frn)?;
+    let volumes = state.volumes.lock().unwrap().clone();
+    let prefix = vol_letter(&volumes, vol).unwrap_or_default();
     state
         .idx
         .read()
         .unwrap()
-        .path_of(f)
-        .map(|p| format!("{prefix}\\{p}"))
+        .path_of(vol, f)
+        .map(|p| format!("{prefix}{p}"))
         .ok_or_else(|| format!("FRN {frn} 不在内存索引中"))
+}
+
+/// 路径 → 卷：按盘字母查注册表（"D:\x" → vol_id）
+fn vol_by_path(volumes: &[(u8, String, i64)], path: &str) -> Option<(u8, i64, String)> {
+    let letter = path.split(['\\', '/', ':']).find(|s| !s.is_empty())?.to_ascii_uppercase();
+    volumes
+        .iter()
+        .find(|(_, r, _)| r.trim_end_matches(['\\', ':']).eq_ignore_ascii_case(&letter))
+        .map(|(v, r, id)| (*v, *id, r.clone()))
 }
 
 #[tauri::command]
 fn resolve_path(state: State<'_, AppState>, path: String) -> Result<String, String> {
-    let volume = state.volume.lock().unwrap().clone();
+    let volumes = state.volumes.lock().unwrap().clone();
+    let (vol, vid, root) = vol_by_path(&volumes, &path).ok_or_else(|| format!("卷未注册：{path}"))?;
     let store = state.store.lock().unwrap();
     let st = store.as_ref().ok_or("索引库未就绪（请先建库）")?;
-    st.frn_by_path(&volume, &path)
+    st.frn_by_path(vid, &root, &path)
         .map_err(|e| format!("路径查询失败：{e}"))?
-        .map(|f| f.to_string())
+        .map(|f| format!("{vol}:{f}"))
         .ok_or_else(|| format!("路径不在索引中：{path}（是否已建库？目录是否存在？）"))
 }
 
@@ -369,18 +428,19 @@ struct PathChainSeg {
 /// 整链解析：返回路径每一级的 FRN+名称（资源管理器式路径条的回跳数据）
 #[tauri::command]
 fn resolve_path_chain(state: State<'_, AppState>, path: String) -> Result<Vec<PathChainSeg>, String> {
-    let volume = state.volume.lock().unwrap().clone();
+    let volumes = state.volumes.lock().unwrap().clone();
+    let (vol, vid, root) = vol_by_path(&volumes, &path).ok_or_else(|| format!("卷未注册：{path}"))?;
     let store = state.store.lock().unwrap();
     let st = store.as_ref().ok_or("索引库未就绪（请先建库）")?;
     let chain = st
-        .path_chain(&volume, &path)
+        .path_chain(vid, &root, &path)
         .map_err(|e| format!("路径查询失败：{e}"))?;
     if chain.is_empty() {
         return Err(format!("路径不在索引中：{path}"));
     }
     Ok(chain
         .into_iter()
-        .map(|s| PathChainSeg { frn: s.frn.to_string(), name: s.name })
+        .map(|s| PathChainSeg { frn: format!("{vol}:{}", s.frn), name: s.name })
         .collect())
 }
 
@@ -390,22 +450,37 @@ struct IndexStatus {
     db_rows: i64,
     volume: String,
     listening: bool,
+    volumes: Vec<VolStatus>,
+}
+
+#[derive(Serialize)]
+struct VolStatus {
+    vol: u8,
+    root: String,
+    rows: i64,
 }
 
 #[tauri::command]
 fn index_status(state: State<'_, AppState>, listening: State<'_, Listening>) -> IndexStatus {
-    let db_rows = state
-        .store
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|s| s.count().ok())
-        .unwrap_or(-1);
+    let volumes = state.volumes.lock().unwrap().clone();
+    let mut db_rows = 0i64;
+    let mut vol_status = Vec::new();
+    {
+        let guard = state.store.lock().unwrap();
+        if let Some(st) = guard.as_ref() {
+            for (vol, root, vid) in &volumes {
+                let rows = st.count(*vid).unwrap_or(-1);
+                db_rows += rows;
+                vol_status.push(VolStatus { vol: *vol, root: root.clone(), rows });
+            }
+        }
+    }
     IndexStatus {
         indexed: state.idx.read().unwrap().entries.len(),
         db_rows,
         volume: state.volume.lock().unwrap().clone(),
         listening: listening.0.load(Ordering::Relaxed),
+        volumes: vol_status,
     }
 }
 
@@ -875,40 +950,42 @@ fn delete_to_trash(
     if op.fAnyOperationsAborted != 0 {
         return Err("操作已中止".into());
     }
-    // 索引同步：目录 → 递归移除子树（store 按父链删，内存索引墓碑化）
-    if let Some(f) = frn.and_then(|s| s.parse::<u64>().ok()) {
+    // 索引同步：目录 → 递归移除子树（store 按父链删，内存索引墓碑化）。
+    // frn 形如 "vol:frn"（多卷复合标识）
+    let parsed = frn.as_ref().and_then(|s| parse_vol_frn(&state, s).ok());
+    if let Some((vol, vid, f)) = parsed {
         let dir = is_dir.unwrap_or(false);
         {
             let guard = state.store.lock().unwrap();
             if let Some(st) = guard.as_ref() {
                 if dir {
-                    let _ = st.delete_subtree(f);
+                    let _ = st.delete_subtree(vid, f);
                 } else {
-                    let _ = st.delete(f);
+                    let _ = st.delete(vid, f);
                 }
             }
         }
         if dir {
             let mut idx = state.idx.write().unwrap();
-            remove_subtree(&mut idx, f);
+            remove_subtree(&mut idx, vol, f);
         } else {
-            state.idx.write().unwrap().remove(f);
+            state.idx.write().unwrap().remove(vol, f);
         }
     }
     Ok(())
 }
 
-/// 递归移除内存索引子树（dfs parent 过滤；单子树通常很小）
-fn remove_subtree(idx: &mut MemoryIndex, root_frn: u64) {
+/// 递归移除内存索引子树（dfs parent 过滤；单子树通常很小；卷内闭合）
+fn remove_subtree(idx: &mut MemoryIndex, vol: u8, root_frn: u64) {
     let mut stack = vec![root_frn];
     while let Some(f) = stack.pop() {
         let children: Vec<u64> = idx
             .entries
             .iter()
-            .filter(|e| e.parent == f && e.frn != u64::MAX)
+            .filter(|e| e.vol == vol && e.parent == f && e.frn != u64::MAX)
             .map(|e| e.frn)
             .collect();
-        idx.remove(f);
+        idx.remove(vol, f);
         stack.extend(children);
     }
 }
@@ -946,19 +1023,19 @@ fn rename_path(
         return Err(format!("同名项已存在：{new_name}"));
     }
     std::fs::rename(src, &dst).map_err(|e| format!("重命名失败：{e}"))?;
-    // 索引同步（frn 提供时）：store 改 name + 内存索引原地改名
-    if let Some(f) = frn.and_then(|s| s.parse::<u64>().ok()) {
+    // 索引同步（frn="vol:frn" 提供时）：store 改 name + 内存索引原地改名
+    if let Some((vol, vid, f)) = frn.as_ref().and_then(|s| parse_vol_frn(&state, s).ok()) {
         {
             let guard = state.store.lock().unwrap();
             if let Some(st) = guard.as_ref() {
-                if let Ok(Some(mut row)) = st.get(f) {
+                if let Ok(Some(mut row)) = st.get(vid, f) {
                     row.name = new_name.to_string();
-                    let _ = st.upsert(&row);
+                    let _ = st.upsert(vid, &row);
                 }
             }
         }
         let wide: Vec<u16> = new_name.encode_utf16().collect();
-        state.idx.write().unwrap().rename(f, &wide);
+        state.idx.write().unwrap().rename(vol, f, &wide);
     }
     Ok(dst.to_string_lossy().to_string())
 }
@@ -1051,10 +1128,13 @@ pub fn app_log(msg: &str) {
 
 #[tauri::command]
 fn rebuild_index(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
-    let volume = state.volume.lock().unwrap().clone();
     let db_path = state.db_path.lock().unwrap().clone();
+    let volumes = state.volumes.lock().unwrap().clone();
     // FR-16 排除规则快照在 spawn 前取（State<'_> 不能跨线程借用）
     let excludes_snapshot = state.excludes.lock().unwrap().clone();
+    if volumes.is_empty() {
+        return Err("无已注册卷（启动异常）".into());
+    }
     // 防重入：已在建库时直接拒绝（前端按钮置灰由 busy 事件控制）
     if REBUILDING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return Err("建库已在进行中".into());
@@ -1070,7 +1150,7 @@ fn rebuild_index(app: AppHandle, state: State<'_, AppState>) -> Result<String, S
         let t0 = Instant::now();
         let tmp_db = format!("{db_path}.building");
         let _ = std::fs::remove_file(&tmp_db);
-        let store = match Store::open(&tmp_db, &volume) {
+        let store = match Store::open(&tmp_db) {
             Ok(s) => s,
             Err(e) => {
                 REBUILDING.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1080,109 +1160,138 @@ fn rebuild_index(app: AppHandle, state: State<'_, AppState>) -> Result<String, S
             }
         };
         app_log("rebuild: tmp db opened");
+        // 多卷：tmp 库内为全部卷分配 vid（building 库的 volumes 表是新建的，vid 与主库无关）
+        let mut tmp_vids: Vec<(u8, String, i64)> = Vec::new();
+        for (vol_id, root, _) in &volumes {
+            match store.ensure_volume(root) {
+                Ok(vid) => tmp_vids.push((*vol_id, root.clone(), vid)),
+                Err(e) => {
+                    REBUILDING.store(false, std::sync::atomic::Ordering::SeqCst);
+                    app_log(&format!("rebuild: ensure volume {root} failed: {e}"));
+                    emit_ok("fs://rebuild-error", serde_json::json!(format!("卷 {root} 注册失败：{e}")));
+                    return;
+                }
+            }
+        }
         // 线程内私有索引（不在建库过程中触碰主状态锁——16:10 BEX64 崩溃根因：
         // 建库线程与监听线程/前端 invoke 竞争 RwLock/Mutex，panicked 后 fail-fast）
         let mut new_idx = MemoryIndex::new();
         let mut rows_buf: Vec<store::Row> = Vec::with_capacity(50_000);
-        let volume_root = volume.clone();
-        let r = monitor::build_inventory(
-            &volume_root,
-            &excludes_snapshot,
-            |row| {
-                let wide: Vec<u16> = row.name.encode_utf16().collect();
-                new_idx.add(row.frn, row.parent_frn, &wide, row.is_dir);
-                rows_buf.push(store::Row {
-                    frn: row.frn,
-                    parent_frn: row.parent_frn,
-                    name: row.name,
-                    is_dir: row.is_dir,
-                    size: row.size,
-                    mtime: row.mtime,
-                });
-                if rows_buf.len() >= 50_000 {
-                    let _ = store.bulk_insert(&rows_buf, 10_000);
-                    rows_buf.clear();
-                }
-            },
-            &mut |n, msg| {
-                emit_ok("fs://rebuild-progress", serde_json::json!({ "count": n, "message": msg }));
-            },
-        );
-        match r {
-            Ok((_rt, n)) => {
-                app_log(&format!("rebuild: inventory done n={n} route={_rt}"));
-                if !rows_buf.is_empty() {
-                    let _ = store.bulk_insert(&rows_buf, 10_000);
-                }
-                app_log("rebuild: final bulk_insert done, finalizing index");
-                new_idx.finalize();
-                app_log("rebuild: finalize done, swapping state");
-                // 正确顺序：tmp 连接自己持有 building 文件——必须先关闭它才能 rename。
-                // ① state 槽放一个「无库」占位（检索短暂走内存索引），②drop 新旧两个连接，
-                // ③rename 原子换名，④重开改名后的主库装回 state
-                let mut new_store_path;
-                {
-                    let app_state = apph.state::<AppState>();
-                    *app_state.idx.write().unwrap() = new_idx;
-                    let mut slot = app_state.store.lock().unwrap();
-                    let _old = slot.take(); // 立即 drop 旧主库连接
-                    new_store_path = tmp_db.clone();
-                    // store（新连接）不装回——先让 rename 跑完，见下方重开逻辑
-                }
-                drop(store); // 释放 building 文件句柄（rename 的前提）
-                app_log("rebuild: old+tmp conns dropped, renaming db files");
-                // 让位式换库：任何环节失败都不丢数据（rename 对被占用文件合法，句柄跟随；
-                // 此前「先删后改名」在 rename 失败时把主库删成了中间态）
-                let mut replaced = false;
-                let old_path = format!("{db_path}.old");
-                let _ = std::fs::remove_file(&old_path);
-                if std::fs::rename(&db_path, &old_path).is_ok() {
-                    if std::fs::rename(&tmp_db, &db_path).is_ok() {
-                        replaced = true;
-                        let _ = std::fs::remove_file(&old_path);
-                        for suffix in ["-wal", "-shm"] {
-                            let _ = std::fs::remove_file(format!("{old_path}{suffix}"));
-                            let _ = std::fs::remove_file(format!("{tmp_db}{suffix}"));
-                        }
-                    } else {
-                        // 主库已让位但新库没就位：把主库换回来，主库数据不丢
-                        let _ = std::fs::rename(&old_path, &db_path);
+        let mut grand = 0usize;
+        let mut route_used = "walk".to_string();
+        for (vol_id, root, vid) in &tmp_vids {
+            let vol_root = format!("{}\\", root.trim_end_matches(['\\', ':']));
+            let r = monitor::build_inventory(
+                &vol_root,
+                &excludes_snapshot,
+                |row| {
+                    let wide: Vec<u16> = row.name.encode_utf16().collect();
+                    new_idx.add(*vol_id, row.frn, row.parent_frn, &wide, row.is_dir);
+                    rows_buf.push(store::Row {
+                        frn: row.frn,
+                        parent_frn: row.parent_frn,
+                        name: row.name,
+                        is_dir: row.is_dir,
+                        size: row.size,
+                        mtime: row.mtime,
+                    });
+                    if rows_buf.len() >= 50_000 {
+                        let _ = store.bulk_insert(*vid, &rows_buf, 10_000);
+                        rows_buf.clear();
                     }
+                },
+                &mut |n, msg| {
+                    emit_ok("fs://rebuild-progress", serde_json::json!({ "count": n, "message": format!("[{root}] {msg}") }));
+                },
+            );
+            match r {
+                Ok((rt, n)) => {
+                    route_used = rt.clone();
+                    grand += n;
+                    app_log(&format!("rebuild: volume {root} done n={n} route={rt}"));
                 }
-                if replaced {
-                    // 清理陈旧 done 标记（本次已成功上位；残留会让下次冷启动误 rescue 空壳库）
-                    let _ = std::fs::remove_file(&format!("{tmp_db}.done"));
-                    for suffix in ["-wal", "-shm"] {
-                        let _ = std::fs::remove_file(format!("{old_path}{suffix}"));
-                        let _ = std::fs::remove_file(format!("{tmp_db}{suffix}"));
-                    }
-                    new_store_path = db_path.clone();
-                } else {
-                    // 让位失败（旧主库仍被本进程外句柄占用等）：building 完整，写 done 标记由下次启动接管
-                    std::fs::write(&format!("{tmp_db}.done"), b"done").ok();
-                    app_log("rebuild: WARNING rename failed, done-marker written (cold-start rescue will pick it up)");
-                    new_store_path = tmp_db.clone(); // 本次进程内继续用 building 库
+                Err(e) => {
+                    REBUILDING.store(false, std::sync::atomic::Ordering::SeqCst);
+                    app_log(&format!("rebuild: volume {root} failed: {e}"));
+                    emit_ok("fs://rebuild-error", serde_json::json!(format!("卷 {root} 建库失败：{e}")));
+                    return;
                 }
-                // 重开数据库装回 state（无论 rename 成败，路径上都存在）
-                match Store::open(&new_store_path, &volume) {
-                    Ok(st) => {
-                        apph.state::<AppState>().store.lock().unwrap().replace(st);
-                    }
-                    Err(e) => app_log(&format!("rebuild: reopen db failed err={e}")),
-                }
-                app_log(&format!("rebuild: db replaced={replaced}, total {:.1}s", t0.elapsed().as_secs_f64()));
-                let secs = t0.elapsed().as_secs_f64();
-                emit_ok(
-                    "fs://rebuild-done",
-                    serde_json::json!({ "count": n, "seconds": secs, "route": "walk" }),
-                );
-                app_log("rebuild: done event emitted");
-            }
-            Err(e) => {
-                emit_ok("fs://rebuild-error", serde_json::json!(format!("建库失败：{e}")));
             }
         }
-        REBUILDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        if !rows_buf.is_empty() {
+            let last_vid = tmp_vids.last().map(|(_, _, v)| *v).unwrap_or(0);
+            let _ = store.bulk_insert(last_vid, &rows_buf, 10_000);
+        }
+        app_log(&format!("rebuild: all volumes done n={grand}, finalizing index"));
+        new_idx.finalize();
+        app_log("rebuild: finalize done, swapping state");
+        // 正确顺序：tmp 连接自己持有 building 文件——必须先关闭它才能 rename。
+        // ① state 槽放一个「无库」占位（检索短暂走内存索引），②drop 新旧两个连接，
+        // ③rename 原子换名，④重开改名后的主库装回 state
+        let mut new_store_path;
+        {
+            let app_state = apph.state::<AppState>();
+            *app_state.idx.write().unwrap() = new_idx;
+            let mut slot = app_state.store.lock().unwrap();
+            let _old = slot.take(); // 立即 drop 旧主库连接
+            new_store_path = tmp_db.clone();
+            // store（新连接）不装回——先让 rename 跑完，见下方重开逻辑
+        }
+        drop(store); // 释放 building 文件句柄（rename 的前提）
+        app_log("rebuild: old+tmp conns dropped, renaming db files");
+        // 让位式换库：任何环节失败都不丢数据（rename 对被占用文件合法，句柄跟随；
+        // 此前「先删后改名」在 rename 失败时把主库删成了中间态）
+        let mut replaced = false;
+        let old_path = format!("{db_path}.old");
+        let _ = std::fs::remove_file(&old_path);
+        if std::fs::rename(&db_path, &old_path).is_ok() {
+            if std::fs::rename(&tmp_db, &db_path).is_ok() {
+                replaced = true;
+                let _ = std::fs::remove_file(&old_path);
+                for suffix in ["-wal", "-shm"] {
+                    let _ = std::fs::remove_file(format!("{old_path}{suffix}"));
+                    let _ = std::fs::remove_file(format!("{tmp_db}{suffix}"));
+                }
+            } else {
+                // 主库已让位但新库没就位：把主库换回来，主库数据不丢
+                let _ = std::fs::rename(&old_path, &db_path);
+            }
+        }
+        if replaced {
+            // 清理陈旧 done 标记（本次已成功上位；残留会让下次冷启动误 rescue 空壳库）
+            let _ = std::fs::remove_file(&format!("{tmp_db}.done"));
+            for suffix in ["-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{old_path}{suffix}"));
+                let _ = std::fs::remove_file(format!("{tmp_db}{suffix}"));
+            }
+            new_store_path = db_path.clone();
+        } else {
+            // 让位失败（旧主库仍被本进程外句柄占用等）：building 完整，写 done 标记由下次启动接管
+            std::fs::write(&format!("{tmp_db}.done"), b"done").ok();
+            app_log("rebuild: WARNING rename failed, done-marker written (cold-start rescue will pick it up)");
+            new_store_path = tmp_db.clone(); // 本次进程内继续用 building 库
+        }
+        // 重开数据库装回 state + 重新映射卷注册表（新库 vid 可能变化，监听线程动态解析）
+        match Store::open(&new_store_path) {
+            Ok(st) => {
+                let mut fresh = Vec::new();
+                for (vol_id, root, _) in &volumes {
+                    if let Ok(vid) = st.ensure_volume(root) {
+                        fresh.push((*vol_id, root.clone(), vid));
+                    }
+                }
+                *apph.state::<AppState>().volumes.lock().unwrap() = fresh;
+                apph.state::<AppState>().store.lock().unwrap().replace(st);
+            }
+            Err(e) => app_log(&format!("rebuild: reopen db failed err={e}")),
+        }
+        app_log(&format!("rebuild: db replaced={replaced}, total {:.1}s", t0.elapsed().as_secs_f64()));
+        let secs = t0.elapsed().as_secs_f64();
+        emit_ok(
+            "fs://rebuild-done",
+            serde_json::json!({ "count": grand, "seconds": secs, "route": route_used }),
+        );
+        app_log("rebuild: done event emitted");
     });
     Ok("建库已启动".into())
 }
@@ -1193,6 +1302,8 @@ static REBUILDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 
 fn spawn_monitor(
     app: AppHandle,
+    vol_id: u8,
+    volume_vid: i64,
     volume: String,
     saved_cursor: Option<(u64, u64)>,
 ) -> std::thread::JoinHandle<()> {
@@ -1258,7 +1369,7 @@ fn spawn_monitor(
                                     if name_hit {
                                         return false;
                                     }
-                                    if let Some(pp) = idx.path_of(parent) {
+                                    if let Some(pp) = idx.path_of(vol_id, parent) {
                                         let full = format!("{}\\{}", pp, name);
                                         let path_hit = excludes_snap
                                             .iter()
@@ -1278,7 +1389,7 @@ fn spawn_monitor(
                             // 全被过滤也要推进游标
                             let guard = app_state.store.lock().unwrap();
                             if let Some(st) = guard.as_ref() {
-                                let _ = st.set_cursor(js.journal_id, js.next_usn);
+                                let _ = st.set_cursor(volume_vid, js.journal_id, js.next_usn);
                             }
                             std::thread::sleep(std::time::Duration::from_millis(300));
                             continue;
@@ -1296,14 +1407,10 @@ fn spawn_monitor(
                                         Change::Created { frn, parent, name, is_dir }
                                         | Change::Renamed { frn, parent, new: name, is_dir, .. } => {
                                             let wide: Vec<u16> = name.encode_utf16().collect();
-                                            rebuilt.add(*frn, *parent, &wide, *is_dir);
+                                            rebuilt.add(vol_id, *frn, *parent, &wide, *is_dir);
                                         }
                                         Change::Deleted { frn, .. } => {
-                                            if let Some(pos) = rebuilt.frn_idx.iter().position(|(f, _)| f == frn) {
-                                                let (_, idx0) = rebuilt.frn_idx[pos];
-                                                rebuilt.entries[idx0 as usize].frn = u64::MAX; // 墓碑
-                                                rebuilt.frn_idx.remove(pos);
-                                            }
+                                            rebuilt.remove(vol_id, *frn);
                                         }
                                         _ => {}
                                     }
@@ -1311,7 +1418,7 @@ fn spawn_monitor(
                                 rebuilt.finalize();
                                 *mi = rebuilt;
                             }
-                            // 同步 SQLite（浏览页数据源）+ 持久化游标：
+                            // 同步 SQLite（浏览页数据源，本卷）+ 持久化游标：
                             // Created/Renamed/Modified → upsert（size/mtime 惰性：USN 记录不带，
                             // 检索页已做「显示时查缺补漏」，此处 0 不影响正确性）
                             {
@@ -1324,7 +1431,7 @@ fn spawn_monitor(
                                             | Change::Renamed { frn, parent, new: name, is_dir, .. } => {
                                                 // 新建/改名：先以 0 值落位（USN 记录不带 size/mtime），
                                                 // Modified 事件或下次建库补齐
-                                                let _ = st.upsert(&store::Row {
+                                                let _ = st.upsert(volume_vid, &store::Row {
                                                     frn: *frn,
                                                     parent_frn: *parent,
                                                     name: name.clone(),
@@ -1335,25 +1442,25 @@ fn spawn_monitor(
                                             }
                                             Change::Modified { frn, .. } => {
                                                 // 内容修改：mtime 置当前（size 未知则拉真实值，失败保留 0）
-                                                if let Ok(Some(mut row)) = st.get(*frn) {
+                                                if let Ok(Some(mut row)) = st.get(volume_vid, *frn) {
                                                     row.mtime = std::time::SystemTime::now()
                                                         .duration_since(std::time::UNIX_EPOCH)
                                                         .map(|d| d.as_secs())
                                                         .unwrap_or(0);
-                                                    let _ = st.upsert(&row);
+                                                    let _ = st.upsert(volume_vid, &row);
                                                 }
                                             }
                                             Change::Deleted { frn, .. } => {
-                                                let _ = st.delete(*frn);
+                                                let _ = st.delete(volume_vid, *frn);
                                             }
                                             Change::JournalWrap => {}
                                         }
                                     }
                                 }
                             }
-                            // 持久化游标（建库期间不写主 DB 游标，避免锁竞争）
+                            // 持久化游标（本卷；建库期间不写主 DB 游标，避免锁竞争）
                             if let Some(st) = app.state::<AppState>().store.lock().unwrap().as_ref() {
-                                let _ = st.set_cursor(js.journal_id, js.next_usn);
+                                let _ = st.set_cursor(volume_vid, js.journal_id, js.next_usn);
                             }
                             // 自动快照钩子（T6）：Modified × 受管目录 × 500ms 防抖 → 独立线程
                             {
@@ -1469,14 +1576,18 @@ fn spawn_monitor(
 fn load_from_store(state: &State<AppState>) -> Result<usize, String> {
     let guard = state.store.lock().unwrap();
     let st = guard.as_ref().ok_or("DB 未就绪")?;
+    let volumes = state.volumes.lock().unwrap().clone();
     let mut idx = state.idx.write().unwrap();
     let mut n = 0usize;
-    let result = st.iter_all(&mut |r: store::Row| {
-        let wide: Vec<u16> = r.name.encode_utf16().collect();
-        idx.add(r.frn, r.parent_frn, &wide, r.is_dir);
-        n += 1;
-    });
-    result.map_err(|e| e.to_string())?;
+    // 全部已注册卷依次加载（vol_id 是复合键高位）
+    for (vol_id, _root, vid) in &volumes {
+        let result = st.iter_all(*vid, &mut |r: store::Row| {
+            let wide: Vec<u16> = r.name.encode_utf16().collect();
+            idx.add(*vol_id, r.frn, r.parent_frn, &wide, r.is_dir);
+            n += 1;
+        });
+        result.map_err(|e| e.to_string())?;
+    }
     idx.finalize();
     Ok(n)
 }
@@ -1547,6 +1658,7 @@ fn main() {
     let state = AppState {
         idx: RwLock::new(MemoryIndex::new()),
         store: Mutex::new(None),
+        volumes: Mutex::new(Vec::new()),
         volume: Mutex::new(volume.clone()),
         db_path: Mutex::new(db_path.clone()),
         versions: Mutex::new(None),
@@ -1656,9 +1768,38 @@ fn main() {
                     let _ = std::fs::remove_file(format!("{building_db}{suffix}"));
                 }
             }
-            match Store::open(&db_path, &volume) {
+            // 多卷：打开 DB → 注册卷表（D: 必在；C:/E: 探测存在即注册）→ 每卷独立 vol_id/游标
+            match Store::open(&db_path) {
                 Ok(st) => {
-                    app.state::<AppState>().store.lock().unwrap().replace(st);
+                    // 卷注册：FM_VOLUME（默认 D:）必在；C:、E: 存在则注册（vol_id 按 0,1,2 分配）
+                    let mut vols: Vec<String> = vec![volume.clone()];
+                    for cand in ["C:", "E:"] {
+                        if !vols.iter().any(|v| v.eq_ignore_ascii_case(cand)) {
+                            let probe = format!("{cand}\\");
+                            if std::path::Path::new(&probe).exists() {
+                                vols.push(cand.to_string());
+                            }
+                        }
+                    }
+                    let mut registry = Vec::new();
+                    {
+                        let app_state = app.state::<AppState>();
+                        let guard = app_state.store.lock().unwrap();
+                        if let Some(st) = guard.as_ref() {
+                            for (i, root) in vols.iter().enumerate() {
+                                match st.ensure_volume(root) {
+                                    Ok(vid) => registry.push((i as u8, root.clone(), vid)),
+                                    Err(e) => app_log(&format!("volume: ensure {root} failed: {e}")),
+                                }
+                            }
+                        }
+                    }
+                    app_log(&format!(
+                        "volumes: {} 个已注册（{}）",
+                        registry.len(),
+                        registry.iter().map(|(v, r, _)| format!("{}={}", v, r)).collect::<Vec<_>>().join(", ")
+                    ));
+                    *app.state::<AppState>().volumes.lock().unwrap() = registry;
                 }
                 Err(e) => eprintln!("DB open failed: {e}"),
             }
@@ -1677,22 +1818,27 @@ fn main() {
                 *app.state::<AppState>().snap_tx.lock().unwrap() = Some(tx);
                 spawn_snapshot_worker(app.handle().clone(), rx);
             }
-            // 从 DB 冷启动加载内存索引
+            // 从 DB 冷启动加载内存索引（全部已注册卷）
             let n = load_from_store(&app.state::<AppState>());
             match n {
                 Ok(n) => println!("内存索引冷启动：{n} 项"),
                 Err(e) => eprintln!("冷启动失败：{e}"),
             }
-            // 启动监听线程（传 DB 持久化游标：避免每次重启从 query_journal 旧位点重放数小时积压）
-            let saved_cursor = app
-                .state::<AppState>()
-                .store
-                .lock()
-                .unwrap()
-                .as_ref()
-                .and_then(|s| s.cursor().ok());
-            let apph = app.handle().clone();
-            spawn_monitor(apph, volume.clone(), saved_cursor);
+            // 每卷一个监听线程（各自游标：volumes 表按卷独立持久化）
+            let registry = {
+                let app_state = app.state::<AppState>();
+                let x = app_state.volumes.lock().unwrap().clone();
+                x
+            };
+            for (vol_id, root, vid) in registry {
+                let saved_cursor = {
+                    let app_state = app.state::<AppState>();
+                    let guard = app_state.store.lock().unwrap();
+                    guard.as_ref().and_then(|s| s.cursor(vid).ok())
+                };
+                let apph = app.handle().clone();
+                spawn_monitor(apph, vol_id, vid, root, saved_cursor);
+            }
             app.state::<Listening>().0.store(true, Ordering::Relaxed);
             Ok(())
         })

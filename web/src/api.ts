@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export interface Hit {
-  frn: string; // >2^53，字符串传输
+  frn: string; // "vol:frn" 复合标识（多卷 + >2^53 精度安全）
   parent: string;
   name: string;
   is_dir: boolean;
@@ -13,7 +13,7 @@ export interface Hit {
 }
 
 export interface ChildRow {
-  frn: string;
+  frn: string; // "vol:frn" 复合标识（多卷 + >2^53 精度安全）
   parent: string;
   name: string;
   is_dir: boolean;
@@ -22,11 +22,18 @@ export interface ChildRow {
   items: number | null;
 }
 
+export interface VolStatus {
+  vol: number;
+  root: string;
+  rows: number;
+}
+
 export interface IndexStatus {
   indexed: number;
   db_rows: number;
   volume: string;
   listening: boolean;
+  volumes: VolStatus[];
 }
 
 export type FsChange =
@@ -41,8 +48,7 @@ export const api = {
     invoke<Hit[]>("search_files", { query, limit }),
   listChildren: (parentFrn: string) =>
     invoke<ChildRow[]>("list_children", { parentFrn }),
-  pathOf: (frn: string) => invoke<string>("path_of", { frn }),
-  resolvePath: (path: string) => invoke<string>("resolve_path", { path }),
+  pathOf: (frn: string) => invoke<string>("path_of", { frn }),  resolvePath: (path: string) => invoke<string>("resolve_path", { path }),
   resolvePathChain: (path: string) =>
     invoke<{ frn: string; name: string }[]>("resolve_path_chain", { path }),
   status: () => invoke<IndexStatus>("index_status"),

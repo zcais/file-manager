@@ -1,4 +1,6 @@
 // T3 infra-store：SQLite 持久化层——WAL、批量写入、流式冷启动、USN 游标断点续传
+// 多卷架构（2026-12-30）：单文件单连接承载 N 个卷；所有方法带 volume_id 参数
+// （不再构造期绑定单卷）；游标随 volumes 表天然按卷独立
 use rusqlite::{params, Connection};
 
 /// 路径链上的一段（逐级解析产物：FRN + 该级名称）
@@ -8,7 +10,8 @@ pub struct PathSeg {
 }
 
 /// 一行文件记录（size/mtime 按架构决策只存这里，内存索引不背）
-pub struct Row {    pub frn: u64,
+pub struct Row {
+    pub frn: u64,
     pub parent_frn: u64,
     pub name: String,
     pub is_dir: bool,
@@ -18,20 +21,26 @@ pub struct Row {    pub frn: u64,
 
 pub struct Store {
     conn: Connection,
-    volume_id: i64,
 }
 
 impl Store {
-    /// 打开（或创建）索引库并绑定卷；WAL + 调优 pragma 一次到位
-    pub fn open(db_path: &str, volume_root: &str) -> rusqlite::Result<Self> {
+    /// 打开（或创建）索引库；WAL + 调优 pragma 一次到位。
+    /// 多卷：不再绑定单一 volume_id，各方法显式传卷
+    pub fn open(db_path: &str) -> rusqlite::Result<Self> {
         let conn = Connection::open(db_path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "cache_size", -65536)?; // 64MB 页缓存
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         Self::migrate(&conn)?;
-        let volume_id = Self::get_or_create_volume(&conn, volume_root)?;
-        Ok(Self { conn, volume_id })
+        Ok(Self { conn })
+    }
+
+    /// 兼容旧签名：打开并确保某卷存在（返回 volume_id）
+    pub fn open_with_volume(db_path: &str, volume_root: &str) -> rusqlite::Result<(Self, i64)> {
+        let s = Self::open(db_path)?;
+        let vid = s.ensure_volume(volume_root)?;
+        Ok((s, vid))
     }
 
     /// 迁移：PRAGMA user_version 单调推进，后续加表/加列都在这里追加版本分支
@@ -64,19 +73,20 @@ impl Store {
         Ok(())
     }
 
-    fn get_or_create_volume(conn: &Connection, root: &str) -> rusqlite::Result<i64> {
-        match conn.query_row("SELECT id FROM volumes WHERE root=?1", params![root], |r| r.get(0)) {
+    /// 确保卷存在，返回其 volume_id（幂等）
+    pub fn ensure_volume(&self, root: &str) -> rusqlite::Result<i64> {
+        match self.conn.query_row("SELECT id FROM volumes WHERE root=?1", params![root], |r| r.get(0)) {
             Ok(id) => Ok(id),
             Err(rusqlite::Error::QueryReturnedNoRows) => {
-                conn.execute("INSERT INTO volumes(root) VALUES(?1)", params![root])?;
-                Ok(conn.last_insert_rowid())
+                self.conn.execute("INSERT INTO volumes(root) VALUES(?1)", params![root])?;
+                Ok(self.conn.last_insert_rowid())
             }
             Err(e) => Err(e),
         }
     }
 
-    /// 批量写入：每 batch_size 行一个事务（千万级吞吐关键；单行事务会慢百倍）
-    pub fn bulk_insert(&self, rows: &[Row], batch_size: usize) -> rusqlite::Result<()> {
+    /// 批量写入指定卷：每 batch_size 行一个事务（千万级吞吐关键；单行事务会慢百倍）
+    pub fn bulk_insert(&self, volume_id: i64, rows: &[Row], batch_size: usize) -> rusqlite::Result<()> {
         let mut i = 0;
         while i < rows.len() {
             let end = (i + batch_size).min(rows.len());
@@ -88,7 +98,7 @@ impl Store {
                 )?;
                 for r in &rows[i..end] {
                     stmt.execute(params![
-                        self.volume_id,
+                        volume_id,
                         r.frn as i64,
                         r.parent_frn as i64,
                         r.name,
@@ -104,12 +114,12 @@ impl Store {
         Ok(())
     }
 
-    /// 流式遍历（冷启动重建内存索引；回调式避免 10M 行中间 Vec）
-    pub fn iter_all(&self, mut f: impl FnMut(Row)) -> rusqlite::Result<()> {
+    /// 流式遍历指定卷（冷启动重建内存索引；回调式避免 10M 行中间 Vec）
+    pub fn iter_all(&self, volume_id: i64, mut f: impl FnMut(Row)) -> rusqlite::Result<()> {
         let mut stmt = self.conn.prepare(
             "SELECT frn,parent_frn,name,attrs,size,mtime FROM files WHERE volume_id=?1",
         )?;
-        let mut rows = stmt.query(params![self.volume_id])?;
+        let mut rows = stmt.query(params![volume_id])?;
         while let Some(r) = rows.next()? {
             let attrs: i64 = r.get(3)?;
             f(Row {
@@ -124,21 +134,26 @@ impl Store {
         Ok(())
     }
 
-    pub fn count(&self) -> rusqlite::Result<i64> {
+    /// 全部卷总行数（状态栏）
+    pub fn count_all(&self) -> rusqlite::Result<i64> {
+        self.conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
+    }
+
+    pub fn count(&self, volume_id: i64) -> rusqlite::Result<i64> {
         self.conn.query_row(
             "SELECT COUNT(*) FROM files WHERE volume_id=?1",
-            params![self.volume_id],
+            params![volume_id],
             |r| r.get(0),
         )
     }
 
     /// USN 增量：单行 upsert（重命名/修改场景）
-    pub fn upsert(&self, r: &Row) -> rusqlite::Result<()> {
+    pub fn upsert(&self, volume_id: i64, r: &Row) -> rusqlite::Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO files(volume_id,frn,parent_frn,name,attrs,size,mtime)
              VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![
-                self.volume_id,
+                volume_id,
                 r.frn as i64,
                 r.parent_frn as i64,
                 r.name,
@@ -151,15 +166,15 @@ impl Store {
     }
 
     /// USN 增量：删除（引用计数语义在上层判断，存储层只管行）
-    pub fn delete(&self, frn: u64) -> rusqlite::Result<usize> {
+    pub fn delete(&self, volume_id: i64, frn: u64) -> rusqlite::Result<usize> {
         self.conn.execute(
             "DELETE FROM files WHERE volume_id=?1 AND frn=?2",
-            params![self.volume_id, frn as i64],
+            params![volume_id, frn as i64],
         )
     }
 
     /// FR-09：删除整棵子树（目录删除）——BFS 收集全部后代 FRN 后单事务批量删
-    pub fn delete_subtree(&self, root_frn: u64) -> rusqlite::Result<usize> {
+    pub fn delete_subtree(&self, volume_id: i64, root_frn: u64) -> rusqlite::Result<usize> {
         let mut all = vec![root_frn];
         let mut i = 0usize;
         while i < all.len() {
@@ -168,7 +183,7 @@ impl Store {
             )?;
             let children: Vec<u64> = {
                 let mut out = Vec::new();
-                let mut rows = stmt.query(params![self.volume_id, all[i] as i64])?;
+                let mut rows = stmt.query(params![volume_id, all[i] as i64])?;
                 while let Some(r) = rows.next()? {
                     out.push(r.get::<_, i64>(0)? as u64);
                 }
@@ -183,34 +198,50 @@ impl Store {
         {
             let mut stmt = tx.prepare("DELETE FROM files WHERE volume_id=?1 AND frn=?2")?;
             for f in &all {
-                n += stmt.execute(params![self.volume_id, *f as i64])?;
+                n += stmt.execute(params![volume_id, *f as i64])?;
             }
         }
         tx.commit()?;
         Ok(n)
     }
 
-    /// 游标持久化：journal_id + next_usn（断点续传的锚）
-    pub fn set_cursor(&self, journal_id: u64, next_usn: u64) -> rusqlite::Result<()> {
+    /// 游标持久化：journal_id + next_usn（断点续传的锚，随 volumes 表按卷独立）
+    pub fn set_cursor(&self, volume_id: i64, journal_id: u64, next_usn: u64) -> rusqlite::Result<()> {
         self.conn.execute(
             "UPDATE volumes SET journal_id=?1, next_usn=?2 WHERE id=?3",
-            params![journal_id as i64, next_usn as i64, self.volume_id],
+            params![journal_id as i64, next_usn as i64, volume_id],
         )?;
         Ok(())
     }
 
-    pub fn cursor(&self) -> rusqlite::Result<(u64, u64)> {
+    pub fn cursor(&self, volume_id: i64) -> rusqlite::Result<(u64, u64)> {
         self.conn.query_row(
             "SELECT journal_id, next_usn FROM volumes WHERE id=?1",
-            params![self.volume_id],
+            params![volume_id],
             |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
         )
     }
 
+    /// 已索引卷清单（root + volume_id + 行数）
+    pub fn list_volumes(&self) -> rusqlite::Result<Vec<(i64, String, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT v.id, v.root,
+                    (SELECT COUNT(*) FROM files f WHERE f.volume_id = v.id)
+             FROM volumes v ORDER BY v.id",
+        )?;
+        let mut out = Vec::new();
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            out.push((r.get(0)?, r.get(1)?, r.get(2)?));
+        }
+        Ok(out)
+    }
+
     /// 目录浏览：按 parent_frn 列出直接子项（目录在前，各按名称排序）。
-    /// count 列 = 目录的直接子项数（一次 LEFT JOIN 聚合，消灭 N+1 查询）
+    /// count 列 = 目录的直接子项数（一次相关子查询聚合，消灭 N+1）
     pub fn list_children_counts(
         &self,
+        volume_id: i64,
         parent_frn: u64,
     ) -> rusqlite::Result<Vec<(Row, Option<i64>)>> {
         let mut stmt = self.conn.prepare(
@@ -220,7 +251,7 @@ impl Store {
              WHERE f.volume_id=?1 AND f.parent_frn=?2
              ORDER BY (f.attrs & 0x10) DESC, f.name COLLATE BINARY ASC",
         )?;
-        let mut rows = stmt.query(params![self.volume_id, parent_frn as i64])?;
+        let mut rows = stmt.query(params![volume_id, parent_frn as i64])?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
             out.push((
@@ -238,35 +269,13 @@ impl Store {
         Ok(out)
     }
 
-    /// 目录浏览：按 parent_frn 列出直接子项（目录在前，各按名称排序））
-    pub fn list_children(&self, parent_frn: u64) -> rusqlite::Result<Vec<Row>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT frn,parent_frn,name,attrs,size,mtime FROM files
-             WHERE volume_id=?1 AND parent_frn=?2
-             ORDER BY (attrs & 0x10) DESC, name COLLATE BINARY ASC",
-        )?;
-        let mut rows = stmt.query(params![self.volume_id, parent_frn as i64])?;
-        let mut out = Vec::new();
-        while let Some(r) = rows.next()? {
-            out.push(Row {
-                frn: r.get::<_, i64>(0)? as u64,
-                parent_frn: r.get::<_, i64>(1)? as u64,
-                name: r.get(2)?,
-                is_dir: r.get::<_, i64>(3)? & 0x10 != 0,
-                size: r.get::<_, i64>(4)? as u64,
-                mtime: r.get::<_, i64>(5)? as u64,
-            });
-        }
-        Ok(out)
-    }
-
     /// 单项信息（路径重建：已知 FRN 取 parent + 名称）
-    pub fn get(&self, frn: u64) -> rusqlite::Result<Option<Row>> {
+    pub fn get(&self, volume_id: i64, frn: u64) -> rusqlite::Result<Option<Row>> {
         let mut stmt = self.conn.prepare(
             "SELECT frn,parent_frn,name,attrs,size,mtime FROM files WHERE volume_id=?1 AND frn=?2",
         )?;
         let mut out = None;
-        let mut rows = stmt.query(params![self.volume_id, frn as i64])?;
+        let mut rows = stmt.query(params![volume_id, frn as i64])?;
         if let Some(r) = rows.next()? {
             out = Some(Row {
                 frn: r.get::<_, i64>(0)? as u64,
@@ -282,20 +291,13 @@ impl Store {
 
     /// path→FRN 反查：从卷根逐段下探（每段一次 parent 索引查询，千万级稳定）。
     /// path 形如 "D:\工作\产品"；返回末端目录的 FRN（不存在返回 Ok(None)）
-    pub fn frn_by_path(&self, root: &str, path: &str) -> rusqlite::Result<Option<u64>> {
-        Ok(self
-            .path_chain(root, path)?
-            .last()
-            .map(|c| c.frn))
+    pub fn frn_by_path(&self, volume_id: i64, root: &str, path: &str) -> rusqlite::Result<Option<u64>> {
+        Ok(self.path_chain(volume_id, root, path)?.last().map(|c| c.frn))
     }
 
     /// path→整链（每级 FRN+name，含中间目录；卷根不包含）。
     /// 供前端资源管理器式路径条逐级回跳
-    pub fn path_chain(
-        &self,
-        root: &str,
-        path: &str,
-    ) -> rusqlite::Result<Vec<PathSeg>> {
+    pub fn path_chain(&self, volume_id: i64, root: &str, path: &str) -> rusqlite::Result<Vec<PathSeg>> {
         let norm = path.trim().trim_end_matches(['\\', '/']).to_string();
         let root_norm = root.trim_end_matches(['\\', ':']);
         let rel = norm
@@ -310,7 +312,7 @@ impl Store {
                  WHERE volume_id=?1 AND parent_frn=?2 AND name=?3 COLLATE NOCASE LIMIT 1",
             )?;
             let row: Option<(i64, String)> = stmt
-                .query_row(params![self.volume_id, parent as i64, seg], |r| {
+                .query_row(params![volume_id, parent as i64, seg], |r| {
                     Ok((r.get::<_, i64>(0)?, r.get(1)?))
                 })
                 .ok();

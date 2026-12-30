@@ -19,7 +19,8 @@ fn main() {
     let _ = std::fs::remove_file(format!("{db}-shm"));
 
     let t_all = Instant::now();
-    let s = store::Store::open(db, "D:\\").expect("open");
+    let s = store::Store::open(db).expect("open");
+    let vol = s.ensure_volume("D:\\").expect("vol");
     println!("== T3 store 压测（10,000,000 行）==");
 
     // 批量写入（合成数据，同 spike bench 的名字生成器）
@@ -53,13 +54,13 @@ fn main() {
             mtime: 1_700_000_000 + (seed & 0x7FFF) as u64,
         });
         if buf.len() == BATCH {
-            s.bulk_insert(&buf, BATCH).expect("bulk");
+            s.bulk_insert(vol, &buf, BATCH).expect("bulk");
             written += buf.len();
             buf.clear();
         }
     }
     if !buf.is_empty() {
-        s.bulk_insert(&buf, BATCH).expect("bulk");
+        s.bulk_insert(vol, &buf, BATCH).expect("bulk");
         written += buf.len();
     }
     let insert_secs = t0.elapsed().as_secs_f64();
@@ -70,14 +71,14 @@ fn main() {
         written as f64 / insert_secs
     );
 
-    let cnt = s.count().expect("count");
+    let cnt = s.count(vol).expect("count");
     println!("COUNT：{} 行（{:.2}s）", fmt(cnt as usize), Instant::now().elapsed().as_secs_f64() - insert_secs);
 
     // 流式读取（冷启动路径）
     let t1 = Instant::now();
     let mut n_read = 0usize;
     let mut name_bytes = 0usize;
-    s.iter_all(|r| {
+    s.iter_all(vol, |r| {
         n_read += 1;
         name_bytes += r.name.len();
     })
@@ -91,8 +92,8 @@ fn main() {
     );
 
     // 游标持久化
-    s.set_cursor(0x01db_99fd_eb6c_f4c5, 0x5b66_ab78).expect("cursor");
-    let (jid, usn) = s.cursor().expect("cursor get");
+    s.set_cursor(vol, 0x01db_99fd_eb6c_f4c5, 0x5b66_ab78).expect("cursor");
+    let (jid, usn) = s.cursor(vol).expect("cursor get");
     println!(
         "游标：journal=0x{jid:x} next_usn=0x{usn:x} {}",
         if jid == 0x01db_99fd_eb6c_f4c5 && usn == 0x5b66_ab78 { "（往返一致 ✅）" } else { "（不一致 ❌）" }
@@ -101,7 +102,7 @@ fn main() {
     // 增量 upsert / delete
     let t2 = Instant::now();
     for i in 0..1000u64 {
-        s.upsert(&Row {
+        s.upsert(vol, &Row {
             frn: 900_000_000 + i,
             parent_frn: 256,
             name: format!("增量测试_{i}.tmp"),
@@ -115,7 +116,7 @@ fn main() {
     let t3 = Instant::now();
     let mut deleted = 0usize;
     for i in 0..1000u64 {
-        deleted += s.delete(900_000_000 + i).expect("delete");
+        deleted += s.delete(vol, 900_000_000 + i).expect("delete");
     }
     println!(
         "增量：1000 次 upsert {:.2}s（单行 {}）· 1000 次 delete {} 行 {:.2}s",
@@ -125,7 +126,7 @@ fn main() {
         t3.elapsed().as_secs_f64()
     );
 
-    let cnt2 = s.count().expect("count2");
+    let cnt2 = s.count(vol).expect("count2");
     println!(
         "收尾：COUNT={cnt2}（应为 {}）· 总耗时 {:.1}s · db 文件见 core\\store-bench.db",
         fmt(cnt2 as usize),
