@@ -11,3 +11,20 @@ temp_files/
 core/*.log
 core/spike-result.txt
 bench-output.txt
+
+# 调试产物（2026-12-30 清理：结论已沉淀记忆，产物不入库）
+core/*.txt
+core/store-bench.db
+core/store-bench.db-shm
+core/store-bench.db-wal
+temp_script/*.exe
+temp_script/*.pdb
+temp_script/pe_out/
+temp_script/*.pdf
+vite-build.txt
+target-tauri-check.txt
+web/target-tauri-check.txt
+web/tauri-final.txt
+temp_script/
+ai-images/
+.zc-code/
