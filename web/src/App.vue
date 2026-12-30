@@ -45,6 +45,7 @@
           <el-menu-item index="versions" title="版本管理"><el-icon><Clock /></el-icon><span>版本管理</span></el-menu-item>
           <el-menu-item index="dedupe" title="重复清理"><el-icon><CopyDocument /></el-icon><span>重复清理</span></el-menu-item>
           <el-menu-item index="tasks" title="任务中心"><el-icon><DataLine /></el-icon><span>任务中心</span></el-menu-item>
+          <el-menu-item index="space" title="空间分析"><el-icon><PieChart /></el-icon><span>空间分析</span></el-menu-item>
           <el-menu-item index="settings" title="设置"><el-icon><Setting /></el-icon><span>设置</span></el-menu-item>
         </el-menu>
         <div v-show="!collapsed" class="mt-auto p-3 vol-divider text-xs text-[color:var(--ink-2)]">
@@ -88,12 +89,13 @@
 
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, computed, markRaw, type Component } from 'vue'
-import { Search, FolderOpened, Clock, CopyDocument, DataLine, Setting, Fold, Expand } from '@element-plus/icons-vue'
+import { Search, FolderOpened, Clock, CopyDocument, DataLine, Setting, Fold, Expand, PieChart } from '@element-plus/icons-vue'
 import SearchView from './views/SearchView.vue'
 import BrowseView from './views/BrowseView.vue'
 import VersionView from './views/VersionView.vue'
 import DedupeView from './views/DedupeView.vue'
 import TaskView from './views/TaskView.vue'
+import SpaceView from './views/SpaceView.vue'
 import SettingsView from './views/SettingsView.vue'
 import DetailPanel from './components/DetailPanel.vue'
 import { mockSearch, volumes, type FileHit } from './mock/data'
@@ -111,6 +113,7 @@ const viewComponents = {
   versions: markRaw(VersionView),
   dedupe: markRaw(DedupeView),
   tasks: markRaw(TaskView),
+  space: markRaw(SpaceView),
   settings: markRaw(SettingsView),
 } as Record<string, Component>
 const viewProps = computed(() => ({

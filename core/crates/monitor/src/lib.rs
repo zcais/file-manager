@@ -462,7 +462,9 @@ pub fn enum_mft(h: HANDLE, high_usn: u64, visit: &mut dyn FnMut(u64, u64, &[u16]
                 if rec_len == 0 || rec_len < REC_HEADER {
                     break;
                 }
-                let frn = u64::from_le_bytes(out[p + 8..p + 16].try_into().unwrap()) & 0x0000_FFFF_FFFF_FFFF;
+                // FRN 保留完整 64 位（高位是 4 位序号 + 48 位 MFT 记录号）：
+                // parent 同样带序号高位，两边必须同域才能父链相连（mask 低位曾致 99.9% 行父链断裂）
+                let frn = u64::from_le_bytes(out[p + 8..p + 16].try_into().unwrap());
                 let parent = u64::from_le_bytes(out[p + 16..p + 24].try_into().unwrap());
                 let attrs = u32::from_le_bytes(out[p + 52..p + 56].try_into().unwrap());
                 let name_bytes = u16::from_le_bytes(out[p + 56..p + 58].try_into().unwrap()) as usize;
@@ -554,7 +556,8 @@ pub fn read_changes(h: HANDLE, js: &JournalState, max: usize) -> Result<(Vec<Cha
             break;
         }
         let reason = u32::from_le_bytes(out[p + 40..p + 44].try_into().unwrap());
-        let frn = u64::from_le_bytes(out[p + 8..p + 16].try_into().unwrap()) & 0x0000_FFFF_FFFF_FFFF;
+        // FRN 保留完整 64 位（与 parent 同域；见 enum_mft 同注释）
+        let frn = u64::from_le_bytes(out[p + 8..p + 16].try_into().unwrap());
         let parent = u64::from_le_bytes(out[p + 16..p + 24].try_into().unwrap());
         let attrs = u32::from_le_bytes(out[p + 52..p + 56].try_into().unwrap());
         let is_dir = attrs & ATTR_DIR != 0;

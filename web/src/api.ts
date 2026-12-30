@@ -28,6 +28,29 @@ export interface VolStatus {
   rows: number;
 }
 
+export interface StatsFile {
+  frn: string;
+  path: string | null;
+  name: string;
+  size: number;
+  mtime: number;
+  root: string;
+}
+
+export interface VolumeStat {
+  vol: number;
+  root: string;
+  total_size: number;
+  files: number;
+  dirs: number;
+}
+
+export interface ExtStat {
+  ext: string;
+  total_size: number;
+  count: number;
+}
+
 export interface IndexStatus {
   indexed: number;
   db_rows: number;
@@ -57,6 +80,11 @@ export const api = {
   excludesSet: (rules: string[]) => invoke<number>("excludes_set", { rules }),
   pinyinGet: () => invoke<boolean>("pinyin_get"),
   pinyinSet: (on: boolean) => invoke<void>("pinyin_set", { on }),
+  // ---- 空间分析（FR-11）----
+  statsTopFiles: (volume?: string, limit = 50) =>
+    invoke<StatsFile[]>("stats_top_files", { volume: volume ?? null, limit }),
+  statsVolumes: () => invoke<VolumeStat[]>("stats_volumes"),
+  statsExts: (limit = 20) => invoke<ExtStat[]>("stats_exts", { limit }),
   // ---- 版本管理（T6）----
   versionListSnapshots: () => invoke<SnapshotInfo[]>("version_list_snapshots"),
   versionListFiles: (limit = 200) =>

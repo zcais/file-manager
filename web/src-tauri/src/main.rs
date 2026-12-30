@@ -205,14 +205,16 @@ impl MemoryIndex {
     }
 
     /// FRN → 完整路径（父链回溯 + 迭代）。
-    /// 终止条件：parent==自身（MFT 根）或 parent==0/5（卷根，遍历路线根不入索引）。
+    /// 终止条件：parent==自身（MFT 根）、parent==0/5（裸根值，walk 路线）、
+    /// 或 parent 低位==5 且带序号高位（NTFS 卷根的真实 FRN，如 0x5_000000000005）。
     /// 全程在 frn_key 空间内（同卷父链，卷位不变）
     fn path_of(&self, vol: u8, frn: u64) -> Option<String> {
         let mut parts = Vec::new();
         let mut cur = frn;
         for _ in 0..64 {
             let e = self.find_by_frn(frn_key(vol, cur))?;
-            let at_root = e.parent == cur || e.parent == 0 || e.parent == 5;
+            let plow = e.parent & 0x0000_FFFF_FFFF_FFFF;
+            let at_root = e.parent == cur || e.parent == 0 || e.parent == 5 || (plow == 5 && e.parent > 5);
             parts.push(self.name_of(e).to_string());
             if at_root {
                 break;
@@ -345,6 +347,55 @@ fn vol_letter(volumes: &[(u8, String, i64)], vol: u8) -> Option<String> {
         .map(|(_, root, _)| format!("{}:\\", root.trim_end_matches(['\\', ':'])))
 }
 
+/// WIN32_FILE_ATTRIBUTE_DATA 一次调用拿 size+mtime（比按路径逐个开句柄轻）
+fn stat_path_size_mtime(path: &str) -> Option<(u64, u64)> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileAttributesExW(lpfilename: *const u16, infoid: u32, lpfileinformation: *mut std::ffi::c_void) -> i32;
+    }
+    const GET_FILEEX_INFO_LEVELS_STANDARD: u32 = 0;
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = [0u8; 36]; // attrs@0, wtime@20..28, sizeHigh@28..32, sizeLow@32..36
+    let ok = unsafe { GetFileAttributesExW(wide.as_ptr(), GET_FILEEX_INFO_LEVELS_STANDARD, buf.as_mut_ptr() as *mut _) };
+    if ok == 0 {
+        return None;
+    }
+    let hi = u32::from_le_bytes(buf[28..32].try_into().unwrap()) as u64;
+    let lo = u32::from_le_bytes(buf[32..36].try_into().unwrap()) as u64;
+    let ft = u64::from_le_bytes(buf[20..28].try_into().unwrap());
+    let mtime = if ft >= 116_444_736_000_000_000 { (ft - 116_444_736_000_000_000) / 10_000_000 } else { 0 };
+    Some((lo | (hi << 32), mtime))
+}
+
+/// size/mtime 惰性自愈：MFT 建库路线不带属性（size/mtime=0 入库），展示时当场
+/// 按真实路径拉值回写库。只处理文件；单次调用带预算上限（调用方控制），
+/// 真实文件已删除/不可达时保持 0（删除场景由 USN 增量另行处理）
+fn heal_size_mtime(
+    st: &store::Store,
+    idx: &MemoryIndex,
+    volumes: &[(u8, String, i64)],
+    vol: u8,
+    vid: i64,
+    row: &mut store::Row,
+) -> bool {
+    if row.is_dir || (row.size > 0 && row.mtime > 0) {
+        return false;
+    }
+    let Some(root) = volumes.iter().find(|(v, _, _)| *v == vol).map(|(_, r, _)| format!("{}:\\", r.trim_end_matches(['\\', ':']))) else {
+        return false;
+    };
+    let Some(rel) = idx.path_of(vol, row.frn) else {
+        return false;
+    };
+    let Some((size, mtime)) = stat_path_size_mtime(&format!("{root}{rel}")) else {
+        return false;
+    };
+    row.size = size;
+    row.mtime = mtime;
+    let _ = st.upsert(vid, row);
+    true
+}
+
 #[tauri::command]
 fn search_files(state: State<'_, AppState>, query: String, limit: Option<usize>) -> Vec<Hit> {
     let volumes = state.volumes.lock().unwrap().clone();
@@ -365,13 +416,20 @@ fn search_files(state: State<'_, AppState>, query: String, limit: Option<usize>)
                     let prefix = vol_letter(&volumes, vol).unwrap_or_default();
                     format!("{prefix}{p}")
                 });
-            // size/mtime 从 SQLite 补（200 行 × 主键查询，毫秒级）
+            // size/mtime 从 SQLite 补（200 行 × 主键查询，毫秒级）；库值为 0 时当场
+            // 按真实路径拉真实值并回写（MFT 建库路线不带属性，惰性自愈）
             if let Some(st) = st {
                 let vid = volumes.iter().find(|(v, _, _)| *v == vol).map(|(_, _, id)| *id);
                 if let Some(vid) = vid {
-                    if let Ok(Some(row)) = st.get(vid, frn) {
-                        h.size = row.size;
-                        h.mtime = row.mtime;
+                    if let Ok(Some(mut row)) = st.get(vid, frn) {
+                        if row.is_dir || (row.size > 0 && row.mtime > 0) {
+                            h.size = row.size;
+                            h.mtime = row.mtime;
+                        } else {
+                            heal_size_mtime(st, &idx, &volumes, vol, vid, &mut row);
+                            h.size = row.size;
+                            h.mtime = row.mtime;
+                        }
                     }
                 }
             }
@@ -413,20 +471,28 @@ fn parse_vol_frn(state: &State<'_, AppState>, s: &str) -> Result<(u8, i64, u64),
 
 #[tauri::command]
 fn list_children(state: State<'_, AppState>, parent_frn: String) -> Result<Vec<ChildRow>, String> {
-    let (_vol, vid, pf) = parse_vol_frn(&state, &parent_frn)?;
+    let (vol, vid, pf) = parse_vol_frn(&state, &parent_frn)?;
+    let volumes = state.volumes.lock().unwrap().clone();
     let guard = state.store.lock().unwrap();
     let st = guard.as_ref().ok_or("索引库未就绪")?;
+    let idx = state.idx.read().unwrap();
     st.list_children_counts(vid, pf)
         .map(|rows| {
             rows.into_iter()
-                .map(|(r, cnt)| ChildRow {
-                    frn: format!("{}:{}", _vol, r.frn),
-                    parent: format!("{}:{}", _vol, r.parent_frn),
-                    name: r.name,
-                    is_dir: r.is_dir,
-                    size: r.size,
-                    mtime: r.mtime,
-                    items: if r.is_dir { cnt } else { None },
+                .map(|(mut r, cnt)| {
+                    // 目录页同样惰性自愈（每页 ≤ 数百行，未 heal 的行只查一次盘）
+                    if !r.is_dir && (r.size == 0 || r.mtime == 0) {
+                        heal_size_mtime(st, &idx, &volumes, vol, vid, &mut r);
+                    }
+                    ChildRow {
+                        frn: format!("{}:{}", vol, r.frn),
+                        parent: format!("{}:{}", vol, r.parent_frn),
+                        name: r.name,
+                        is_dir: r.is_dir,
+                        size: r.size,
+                        mtime: r.mtime,
+                        items: if r.is_dir { cnt } else { None },
+                    }
                 })
                 .collect()
         })
@@ -507,6 +573,102 @@ struct VolStatus {
     vol: u8,
     root: String,
     rows: i64,
+}
+
+#[tauri::command]
+fn stats_top_files(
+    state: State<'_, AppState>,
+    volume: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<StatsFileDto>, String> {
+    let guard = state.store.lock().unwrap();
+    let st = guard.as_ref().ok_or("索引库未就绪")?;
+    let vid = match &volume {
+        Some(v) => {
+            let vols = state.volumes.lock().unwrap();
+            vols.iter().find(|(_, root, _)| root == v).map(|(_, _, vid)| *vid)
+        }
+        None => None,
+    };
+    let rows = st
+        .top_files(vid, limit.unwrap_or(50))
+        .map_err(|e| e.to_string())?;
+    let vols = state.volumes.lock().unwrap();
+    Ok(rows
+        .into_iter()
+        .map(|(r, vid)| {
+            let (vol, root) = vols
+                .iter()
+                .find(|(_, _, v)| *v == vid)
+                .map(|(v, r, _)| (*v, r.clone()))
+                .unwrap_or((0u8, String::new()));
+            StatsFileDto {
+                frn: format!("{}:{}", vol, r.frn),
+                path: None,
+                name: r.name,
+                size: r.size,
+                mtime: r.mtime,
+                root,
+            }
+        })
+        .collect())
+}
+
+#[derive(Serialize)]
+struct StatsFileDto {
+    frn: String,
+    path: Option<String>,
+    name: String,
+    size: u64,
+    mtime: u64,
+    root: String,
+}
+
+#[derive(Serialize)]
+struct VolumeStatDto {
+    vol: u8,
+    root: String,
+    total_size: u64,
+    files: i64,
+    dirs: i64,
+}
+
+#[tauri::command]
+fn stats_volumes(state: State<'_, AppState>) -> Result<Vec<VolumeStatDto>, String> {
+    let guard = state.store.lock().unwrap();
+    let st = guard.as_ref().ok_or("索引库未就绪")?;
+    let stats = st.volume_stats().map_err(|e| e.to_string())?;
+    let vols = state.volumes.lock().unwrap();
+    Ok(stats
+        .into_iter()
+        .map(|(vid, total, files, dirs)| {
+            let (vol, root) = vols
+                .iter()
+                .find(|(_, _, v)| *v == vid)
+                .map(|(v, r, _)| (*v, r.clone()))
+                .unwrap_or((0, String::new()));
+            VolumeStatDto { vol, root, total_size: total, files, dirs }
+        })
+        .collect())
+}
+
+#[derive(Serialize)]
+struct ExtStatDto {
+    ext: String,
+    total_size: u64,
+    count: i64,
+}
+
+#[tauri::command]
+fn stats_exts(state: State<'_, AppState>, limit: Option<u32>) -> Result<Vec<ExtStatDto>, String> {
+    let guard = state.store.lock().unwrap();
+    let st = guard.as_ref().ok_or("索引库未就绪")?;
+    Ok(st
+        .ext_stats(limit.unwrap_or(20))
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|(ext, total, cnt)| ExtStatDto { ext, total_size: total, count: cnt })
+        .collect())
 }
 
 #[tauri::command]
@@ -1260,6 +1422,8 @@ fn rebuild_index(app: AppHandle, state: State<'_, AppState>) -> Result<String, S
         let mut grand = 0usize;
         let mut route_used = "walk".to_string();
         for (vol_id, root, vid) in &tmp_vids {
+            // 当前卷 vid 供闭包与卷边界 flush 共用（rows_buf 决不能带上一卷的 vid 落库）
+            let mut cur_vid = *vid;
             let vol_root = format!("{}\\", root.trim_end_matches(['\\', ':']));
             let r = monitor::build_inventory(
                 &vol_root,
@@ -1276,7 +1440,7 @@ fn rebuild_index(app: AppHandle, state: State<'_, AppState>) -> Result<String, S
                         mtime: row.mtime,
                     });
                     if rows_buf.len() >= 50_000 {
-                        let _ = store.bulk_insert(*vid, &rows_buf, 10_000);
+                        let _ = store.bulk_insert(cur_vid, &rows_buf, 10_000);
                         rows_buf.clear();
                     }
                 },
@@ -1284,6 +1448,12 @@ fn rebuild_index(app: AppHandle, state: State<'_, AppState>) -> Result<String, S
                     emit_ok("fs://rebuild-progress", serde_json::json!({ "count": n, "message": format!("[{root}] {msg}") }));
                 },
             );
+            // 卷边界 flush：残留行属于刚跑完的这卷（此前残留被灌进下一卷的 vid，
+            // 实证：D: 整 700,000 行 + 尾部 728 行串到 C:，检索/浏览按 vid 查号错行）
+            if !rows_buf.is_empty() {
+                let _ = store.bulk_insert(cur_vid, &rows_buf, 10_000);
+                rows_buf.clear();
+            }
             match r {
                 Ok((rt, n)) => {
                     route_used = rt.clone();
@@ -1763,6 +1933,9 @@ fn main() {
             resolve_path_chain,
             pinyin_get,
             pinyin_set,
+            stats_top_files,
+            stats_volumes,
+            stats_exts,
             excludes_get,
             excludes_set,
             index_status,
