@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/spike-usn", "crates/store", "crates/monitor"]
+members = ["crates/spike-usn", "crates/store", "crates/monitor", "crates/versioning", "crates/dedupe"]
 # app-tauri（web/src-tauri）为独立 workspace——不在 core 树内（目录层级所致），依赖走 path 引用 core crates
 
 # spike 阶段：依赖包开 O1（检索性能不失真），本包保持快速编译

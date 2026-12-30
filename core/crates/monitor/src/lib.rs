@@ -67,6 +67,77 @@ extern "system" {
     fn GetLastError() -> DWORD;
 }
 
+/// 真实 FRN → 绝对路径（OpenFileById + GetFinalPathNameByHandleW）。
+/// USN 监听报真实 FRN，而 walk 建库的内存索引用合成 FRN（0x8000 高位）——两个编号域不通，
+/// 自动快照钩子解析路径必须走系统级「按 ID 打开」，不能依赖内存索引。
+pub fn path_by_frn(root: &str, frn: u64) -> Option<String> {
+    // FILE_ID_DESCRIPTOR 实布局（x64，24 字节）：dwSize@0 + Type@4 + union@8（LARGE_INTEGER 8B / FILE_ID_128 16B）
+    #[repr(C)]
+    struct FileIdDescriptor {
+        dw_size: u32,
+        ty: u32,
+        file_id: u64,
+        _ext: [u8; 8], // FILE_ID_128 剩余空间（FileIdDescriptor 类型不使用）
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenFileById(
+            volumehint: HANDLE,
+            lpfileid: *const c_void,
+            dwdesiredaccess: DWORD,
+            dwsharemode: DWORD,
+            lpsecurityattributes: *mut c_void,
+            dwflags: DWORD,
+        ) -> HANDLE;
+        fn GetFinalPathNameByHandleW(
+            hfile: HANDLE,
+            lpszfilepath: *mut u16,
+            cchfilepath: DWORD,
+            dwflags: DWORD,
+        ) -> DWORD;
+    }
+    const FILE_ID_TYPE_FILE_ID_DESCRIPTOR: u32 = 2;
+    const FILE_SHARE_ALL: DWORD = 1 | 2 | 4;
+    const FILE_FLAG_BACKUP_SEMANTICS: DWORD = 0x0200_0000;
+    const VOLUME_NAME_DOS: DWORD = 0x1;
+    const FILE_READ_ATTRIBUTES: DWORD = 0x0080;
+
+    // 提示句柄用 access=0（GENERIC_READ 需提权，非提权 shell err=5；access=0 实测可开）
+    let h = unsafe { open_volume_ro(root) }.ok()?;
+    let mk = |id: u64| FileIdDescriptor {
+        dw_size: 24,
+        ty: FILE_ID_TYPE_FILE_ID_DESCRIPTOR,
+        file_id: id,
+        _ext: [0; 8],
+    };
+    // 原样 64 位优先（USN 记录的 FileReferenceNumber 即 FileId），失败退 mask 48 位
+    let mut hf = unsafe {
+        OpenFileById(h, &mk(frn) as *const _ as *const c_void, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, std::ptr::null_mut(), FILE_FLAG_BACKUP_SEMANTICS)
+    };
+    if hf == -1isize as HANDLE {
+        hf = unsafe {
+            OpenFileById(h, &mk(frn & 0x0000_FFFF_FFFF_FFFF) as *const _ as *const c_void, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, std::ptr::null_mut(), FILE_FLAG_BACKUP_SEMANTICS)
+        };
+    }
+    unsafe { close_handle_raw(h) };
+    if hf == -1isize as HANDLE {
+        return None;
+    }
+    let mut buf = [0u16; 1024];
+    let n = unsafe { GetFinalPathNameByHandleW(hf, buf.as_mut_ptr(), 1024, VOLUME_NAME_DOS) };
+    unsafe { CloseHandle(hf) };
+    if n == 0 || n as usize > buf.len() {
+        return None;
+    }
+    // 返回 \\?\D:\... → 去前缀
+    let s = String::from_utf16_lossy(&buf[..n as usize]);
+    Some(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string())
+}
+
+fn close_handle_raw(h: HANDLE) {
+    unsafe { CloseHandle(h) };
+}
+
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -269,7 +340,94 @@ fn decode_gbk(bytes: &[u8]) -> Option<String> {
     }
 }
 
-/// MFT 全量枚举入口（冷启动建库存根：FRN→parent/name/attrs）
+/// USN 环境自诊断（FR-16）：按 FSCTL 逐个探测，分类环境判定。
+/// 门禁指纹（2026-12 实证）：良性 FSCTL（10/25）报非 1 错误而 USN 系（36/44）报 err=1
+/// = 系统「USN 门禁」定向拦截；此时增量监听仍可用（fsutil queryjournal 豁免 + READ 直调）。
+pub struct UsnProbe {
+    pub name: &'static str,
+    pub ok: bool,
+    pub last_error: u32,
+}
+
+pub struct UsnDiagnosis {
+    pub probes: Vec<UsnProbe>,
+    pub read_open: bool,
+    pub read_error: u32,
+    pub fsutil_ok: bool,
+    pub verdict: &'static str, // ok / gated / unavailable
+}
+
+pub fn diagnose_usn(root: &str) -> UsnDiagnosis {
+    // CTL_CODE(DeviceType=9, func, METHOD_BUFFERED, FILE_ANY_ACCESS)
+    let code = |func: DWORD| -> DWORD { (0x0000_0009 << 16) | (func << 2) };
+    let probe = |name: &'static str, func: DWORD, inbuf: *mut c_void, inlen: DWORD| -> UsnProbe {
+        let h = match open_volume_ro(root) {
+            Ok(h) => h,
+            Err(e) => return UsnProbe { name, ok: false, last_error: e },
+        };
+        let mut out = [0u8; 64];
+        let mut ret: DWORD = 0;
+        let ok = unsafe {
+            DeviceIoControl(h, code(func), inbuf, inlen, out.as_mut_ptr() as *mut c_void, out.len() as DWORD, &mut ret, std::ptr::null_mut())
+        };
+        let err = if ok == 0 { unsafe { GetLastError() } } else { 0 };
+        close_handle(h);
+        UsnProbe { name, ok: ok != 0, last_error: err }
+    };
+    // 良性对照组：GET_RETRIEVAL_POINTERS(10) / GET_NTFS_FILE_RECORD(25)——空入参必失败，
+    // 但失败码可区分「门禁 err=1」与「参数错 err=87」
+    let mut probes = Vec::new();
+    probes.push(probe("FSCTL 10 检索指针", 10, std::ptr::null_mut(), 0));
+    probes.push(probe("FSCTL 25 文件记录", 25, std::ptr::null_mut(), 0));
+    // USN 系：QUERY(36) / ENUM(44)。38(CREATE) 有副作用不探测
+    probes.push(probe("FSCTL 36 USN查询", 36, std::ptr::null_mut(), 0));
+    let med = [0u8; 16]; // ENUM 需要输入缓冲，空缓冲同样能暴露拦截错误码
+    let med_ptr = &med as *const _ as *mut c_void;
+    probes.push(probe("FSCTL 44 USN枚举", 44, med_ptr, med.len() as DWORD));
+
+    let query = &probes[2]; // FSCTL 36 USN查询
+    let e10 = probes[0].last_error;
+    let e25 = probes[1].last_error;
+    let benign_not_1 = (e10 != 0 && e10 != 1) || (e25 != 0 && e25 != 1);
+
+    // READ 通道：走生产路径 query_journal（QUERY 拦截时自动 fsutil 兜底）
+    let mut read_open = false;
+    let mut read_error = 0u32;
+    let mut fsutil_ok = false;
+    if let Ok(h) = open_volume_ro(root) {
+        match query_journal(h, root) {
+            Ok(js) => {
+                // QUERY 被拦但 query_journal 仍返回 Ok = fsutil 兜底通道生效
+                fsutil_ok = !query.ok;
+                // 立即返回的 READ 探测：bytes_to_wait_for=0, timeout=0
+                let mut rud = [0u8; 32];
+                rud[0..8].copy_from_slice(&js.next_usn.to_le_bytes());
+                rud[8..12].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+                let mut out = [0u8; 4096];
+                let mut ret: DWORD = 0;
+                let ok = unsafe {
+                    DeviceIoControl(h, FSCTL_READ_USN_JOURNAL, rud.as_mut_ptr() as *mut c_void, rud.len() as DWORD, out.as_mut_ptr() as *mut c_void, out.len() as DWORD, &mut ret, std::ptr::null_mut())
+                };
+                if ok != 0 {
+                    read_open = true;
+                } else {
+                    read_error = unsafe { GetLastError() };
+                }
+            }
+            Err(_e) => {}
+        }
+        close_handle(h);
+    }
+
+    let verdict = if query.ok {
+        "ok"
+    } else if query.last_error == 1 && benign_not_1 {
+        "gated"
+    } else {
+        "unavailable"
+    };
+    UsnDiagnosis { probes, read_open, read_error, fsutil_ok, verdict }
+}
 pub fn enum_mft(h: HANDLE, visit: &mut dyn FnMut(u64, u64, &[u16], bool)) -> Result<(), DWORD> {
     #[repr(C)]
     struct Med {
