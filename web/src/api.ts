@@ -66,8 +66,10 @@ export const api = {
     invoke<number>("version_set_managed_dirs", { dirs }),
   revealInExplorer: (path: string) => invoke<void>("reveal_in_explorer", { path }),
   openPath: (path: string) => invoke<void>("open_path", { path }),
-  deleteToTrash: (path: string) => invoke<void>("delete_to_trash", { path }),
-  renamePath: (path: string, newName: string) => invoke<string>("rename_path", { path, newName }),
+  deleteToTrash: (path: string, frn?: string, isDir?: boolean) =>
+    invoke<void>("delete_to_trash", { path, frn: frn ?? null, isDir: isDir ?? null }),
+  renamePath: (path: string, newName: string, frn?: string) =>
+    invoke<string>("rename_path", { path, newName, frn: frn ?? null }),
   dedupeScan: (roots: string[]) => invoke<DupGroupDto[]>("dedupe_scan", { roots }),
   dedupeLinkGroup: (keep: DupPathDto, dups: DupPathDto[]) =>
     invoke<{ linked: string[]; failed: [string, string][] }>("dedupe_link_group", { keep, dups }),

@@ -461,8 +461,10 @@ const ctxMenuItems = computed(() => {
         const newName = res?.value?.trim()
         if (!newName || newName === row.label) return
         try {
-          await api.renamePath(fullPath, newName)
+          await api.renamePath(fullPath, newName, row.frn)
           ElMessage.success(`已重命名为：${newName}`)
+          // 本地即时更新（不等重新拉取）
+          row.label = newName
           await loadChildren()
         } catch (e) {
           ElMessage.error(String(e))
@@ -484,8 +486,10 @@ const ctxMenuItems = computed(() => {
           return
         }
         try {
-          await api.deleteToTrash(fullPath)
+          await api.deleteToTrash(fullPath, row.frn, row.isDir)
           ElMessage.success('已移入回收站：' + row.label)
+          // 本地即时移除（不等 USN 回流）
+          rows.value = rows.value.filter((r) => r.frn !== row.frn)
           await loadChildren()
         } catch (e) {
           ElMessage.error(String(e))

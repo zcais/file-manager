@@ -47,6 +47,25 @@
       </el-table-column>
       <template #empty>{{ props.query ? '无匹配结果' : '输入关键词开始检索' }}</template>
     </el-table>
+
+    <!-- 右键菜单（FR-09） -->
+    <teleport to="body">
+      <div
+        v-if="ctx"
+        class="ctx-menu fixed z-[3000] w-44 rounded-md border border-gray-200 bg-white shadow-lg py-1 text-sm select-none"
+        :style="{ left: ctx.x + 'px', top: ctx.y + 'px' }"
+      >
+        <div
+          v-for="m in ctxMenuItems"
+          :key="m.label"
+          class="px-3 py-1.5 hover:bg-gray-100 cursor-pointer flex items-center gap-2"
+          :class="m.danger ? 'text-red-500' : ''"
+          @click.stop="m.run()"
+        >
+          {{ m.label }}
+        </div>
+      </div>
+    </teleport>
   </div>
 </template>
 
@@ -171,21 +190,131 @@ function onRow(row: Hit) {
   )
 }
 
-/* 右键：复制路径 */
+/* 右键菜单：打开 / 定位 / 复制路径 / 重命名 / 删除（FR-09，同 BrowseView 语义） */
 const ctx = ref<{ x: number; y: number; row: Hit } | null>(null)
 function onRowCtx(row: Hit, _c: unknown, e: MouseEvent) {
   e.preventDefault()
-  ctx.value = { x: e.clientX, y: e.clientY, row }
+  ctx.value = {
+    x: Math.min(e.clientX, window.innerWidth - 190),
+    y: Math.min(e.clientY, window.innerHeight - 300),
+    row,
+  }
 }
 function closeCtx() {
   ctx.value = null
 }
-function copyRowPath() {
-  const r = ctx.value?.row
-  closeCtx()
-  if (!r?.path) return
-  navigator.clipboard?.writeText(r.path).then(() => ElMessage.success('已复制：' + r.path)).catch(() => {})
+function onWinCtx(e: MouseEvent) {
+  if (ctx.value && !(e.target as HTMLElement).closest('.ctx-menu')) closeCtx()
 }
+function onKey(e: KeyboardEvent) {
+  if (e.key === 'Escape') closeCtx()
+}
+onMounted(() => {
+  window.addEventListener('click', closeCtx)
+  window.addEventListener('contextmenu', onWinCtx)
+  window.addEventListener('keydown', onKey)
+})
+onUnmounted(() => {
+  unChanged?.()
+  clearTimeout(debounce)
+  window.removeEventListener('click', closeCtx)
+  window.removeEventListener('contextmenu', onWinCtx)
+  window.removeEventListener('keydown', onKey)
+})
+
+const ctxMenuItems = computed(() => {
+  const row = ctx.value?.row
+  if (!row) return []
+  return [
+    {
+      label: row.is_dir ? '打开' : '打开',
+      danger: false,
+      run: async () => {
+        closeCtx()
+        try {
+          await api.openPath(row.path || '')
+        } catch (e) {
+          ElMessage.error(String(e))
+        }
+      },
+    },
+    {
+      label: '在资源管理器中显示',
+      danger: false,
+      run: async () => {
+        closeCtx()
+        try {
+          await api.revealInExplorer(row.path || '')
+        } catch (e) {
+          ElMessage.error(String(e))
+        }
+      },
+    },
+    {
+      label: '复制路径',
+      danger: false,
+      run: () => {
+        closeCtx()
+        if (!row.path) return
+        navigator.clipboard?.writeText(row.path).then(() => ElMessage.success('已复制：' + row.path)).catch(() => {})
+      },
+    },
+    {
+      label: '重命名',
+      danger: false,
+      run: async () => {
+        closeCtx()
+        if (!row.path) {
+          ElMessage.warning('该结果暂无完整路径（请先重建索引）')
+          return
+        }
+        const res = await ElMessageBox.prompt('输入新名称', `重命名：${row.name}`, {
+          confirmButtonText: '重命名',
+          cancelButtonText: '取消',
+          inputValue: row.name,
+          inputValidator: (v: string) => (v && v.trim() ? true : '名称不能为空'),
+        }).catch(() => null)
+        const newName = res?.value?.trim()
+        if (!newName || newName === row.name) return
+        try {
+          await api.renamePath(row.path, newName, row.frn)
+          ElMessage.success(`已重命名为：${newName}`)
+          doSearch(props.query) // 刷新结果
+        } catch (e) {
+          ElMessage.error(String(e))
+        }
+      },
+    },
+    {
+      label: '删除（移入回收站）',
+      danger: true,
+      run: async () => {
+        closeCtx()
+        if (!row.path) {
+          ElMessage.warning('该结果暂无完整路径（请先重建索引）')
+          return
+        }
+        try {
+          await ElMessageBox.confirm(`确定将「${row.name}」移入回收站？`, '删除确认', {
+            confirmButtonText: '移入回收站',
+            cancelButtonText: '取消',
+            type: 'warning',
+          })
+        } catch {
+          return
+        }
+        try {
+          await api.deleteToTrash(row.path, row.frn, row.is_dir)
+          ElMessage.success('已移入回收站：' + row.name)
+          rows.value = rows.value.filter((r) => r.frn !== row.frn)
+          total.value = Math.max(0, total.value - 1)
+        } catch (e) {
+          ElMessage.error(String(e))
+        }
+      },
+    },
+  ]
+})
 </script>
 
 <style scoped>

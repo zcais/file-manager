@@ -158,6 +158,38 @@ impl Store {
         )
     }
 
+    /// FR-09：删除整棵子树（目录删除）——BFS 收集全部后代 FRN 后单事务批量删
+    pub fn delete_subtree(&self, root_frn: u64) -> rusqlite::Result<usize> {
+        let mut all = vec![root_frn];
+        let mut i = 0usize;
+        while i < all.len() {
+            let mut stmt = self.conn.prepare(
+                "SELECT frn FROM files WHERE volume_id=?1 AND parent_frn=?2",
+            )?;
+            let children: Vec<u64> = {
+                let mut out = Vec::new();
+                let mut rows = stmt.query(params![self.volume_id, all[i] as i64])?;
+                while let Some(r) = rows.next()? {
+                    out.push(r.get::<_, i64>(0)? as u64);
+                }
+                out
+            };
+            drop(stmt);
+            all.extend(children);
+            i += 1;
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let mut n = 0usize;
+        {
+            let mut stmt = tx.prepare("DELETE FROM files WHERE volume_id=?1 AND frn=?2")?;
+            for f in &all {
+                n += stmt.execute(params![self.volume_id, *f as i64])?;
+            }
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
     /// 游标持久化：journal_id + next_usn（断点续传的锚）
     pub fn set_cursor(&self, journal_id: u64, next_usn: u64) -> rusqlite::Result<()> {
         self.conn.execute(

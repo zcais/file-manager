@@ -80,6 +80,64 @@ impl MemoryIndex {
         self.frn_idx.sort_unstable_by_key(|e| e.0);
     }
 
+    /// FR-09 删除同步：墓碑标记（frn=u64::MAX 使二分失效即不可检索）。
+    /// arena 空间不回收（重构时统一压实）；子树由调用方递归处理
+    fn remove(&mut self, frn: u64) {
+        if let Ok(i) = self.frn_idx.binary_search_by_key(&frn, |e| e.0) {
+            let e_idx = self.frn_idx[i].1 as usize;
+            self.entries[e_idx].frn = u64::MAX;
+            self.frn_idx.remove(i);
+        }
+    }
+
+    /// FR-09 重命名同步：重写 arena 内名字（原地，新名 ≤ 旧名 UTF-8 长度时零迁移；
+    /// 更长则整表重建代价大——改名低频，接受近似：写不满时退化为 remove+add 由调用方处理）
+    fn rename(&mut self, frn: u64, new_name: &[u16]) {
+        let Some(i) = self.frn_idx.binary_search_by_key(&frn, |e| e.0).ok() else {
+            return;
+        };
+        let e_idx = self.frn_idx[i].1 as usize;
+        let (s, e_) = {
+            let off = self.entries[e_idx].name_off as usize;
+            (self.starts[off] as usize, self.starts[off + 1] as usize)
+        };
+        let mut buf = [0u8; 4];
+        let new_bytes_len: usize = new_name
+            .iter()
+            .map(|&c| char::from_u32(c as u32).unwrap_or('\u{FFFD}').encode_utf8(&mut buf).len())
+            .sum();
+        let old_len = e_ - s;
+        if new_bytes_len <= old_len {
+            // 原地覆写（新名短于旧名：尾部余量填 0 长度不变，starts 不动）
+            let mut pos = s;
+            for &c in new_name {
+                let ch = char::from_u32(c as u32).unwrap_or('\u{FFFD}');
+                let enc = ch.encode_utf8(&mut buf).as_bytes();
+                self.names[pos..pos + enc.len()].copy_from_slice(enc);
+                pos += enc.len();
+            }
+            for b in &mut self.names[pos..e_] {
+                *b = 0;
+            }
+        } else {
+            // 新名更长：追加到 arena 尾部，改指向（旧空间留待压实）
+            let off = self.names.len() as u32;
+            for &c in new_name {
+                let ch = char::from_u32(c as u32).unwrap_or('\u{FFFD}');
+                let enc = ch.encode_utf8(&mut buf).as_bytes();
+                self.names.extend_from_slice(enc);
+            }
+            // starts 追加新长度并让 name_off 指向新段
+            let start_idx = self.entries.len();
+            if self.starts.len() == start_idx + 1 {
+                self.starts[start_idx] = off;
+            }
+            self.starts.push(self.names.len() as u32);
+            self.entries[e_idx].name_off = start_idx as u32;
+            self.entries[e_idx].name_len = (self.names.len() as u32 - off) as u16;
+        }
+    }
+
     fn name_of(&self, e: &Entry) -> &str {
         let s = self.starts[e.name_off as usize] as usize;
         let e_ = self.starts[e.name_off as usize + 1] as usize;
@@ -277,8 +335,7 @@ fn list_children(state: State<'_, AppState>, parent_frn: String) -> Result<Vec<C
 }
 
 #[tauri::command]
-fn path_of(state: State<'_, AppState>, frn: String) -> Result<String, String> {
-    let f = frn.parse::<u64>().map_err(|_| format!("非法 FRN：{frn}"))?;
+fn path_of(state: State<'_, AppState>, frn: String) -> Result<String, String> {    let f = frn.parse::<u64>().map_err(|_| format!("非法 FRN：{frn}"))?;
     let volume = state.volume.lock().unwrap().clone();
     let prefix = format!("{}:", volume.trim_end_matches(['\\', ':']));
     state
@@ -706,9 +763,15 @@ fn open_path(path: String) -> Result<(), String> {
     }
 }
 
-/// 删除并移入回收站（SHFileOperationW FOF_ALLOWUNDO；确认弹窗由前端负责）
+/// 删除并移入回收站（SHFileOperationW FOF_ALLOWUNDO；确认弹窗由前端负责）。
+/// frn 提供时同步内存索引与 store（即时一致，不等 USN 事件）
 #[tauri::command]
-fn delete_to_trash(path: String) -> Result<(), String> {
+fn delete_to_trash(
+    state: State<'_, AppState>,
+    path: String,
+    frn: Option<String>,
+    is_dir: Option<bool>,
+) -> Result<(), String> {
     if path.is_empty() {
         return Err("路径为空".into());
     }
@@ -734,12 +797,52 @@ fn delete_to_trash(path: String) -> Result<(), String> {
     if op.fAnyOperationsAborted != 0 {
         return Err("操作已中止".into());
     }
+    // 索引同步：目录 → 递归移除子树（store 按父链删，内存索引墓碑化）
+    if let Some(f) = frn.and_then(|s| s.parse::<u64>().ok()) {
+        let dir = is_dir.unwrap_or(false);
+        {
+            let guard = state.store.lock().unwrap();
+            if let Some(st) = guard.as_ref() {
+                if dir {
+                    let _ = st.delete_subtree(f);
+                } else {
+                    let _ = st.delete(f);
+                }
+            }
+        }
+        if dir {
+            let mut idx = state.idx.write().unwrap();
+            remove_subtree(&mut idx, f);
+        } else {
+            state.idx.write().unwrap().remove(f);
+        }
+    }
     Ok(())
 }
 
-/// 重命名（同目录内改名；索引由 USN 监听自动跟进）
+/// 递归移除内存索引子树（dfs parent 过滤；单子树通常很小）
+fn remove_subtree(idx: &mut MemoryIndex, root_frn: u64) {
+    let mut stack = vec![root_frn];
+    while let Some(f) = stack.pop() {
+        let children: Vec<u64> = idx
+            .entries
+            .iter()
+            .filter(|e| e.parent == f && e.frn != u64::MAX)
+            .map(|e| e.frn)
+            .collect();
+        idx.remove(f);
+        stack.extend(children);
+    }
+}
+
+/// 重命名（同目录内改名；frn 提供时同步内存索引与 store）
 #[tauri::command]
-fn rename_path(path: String, new_name: String) -> Result<String, String> {
+fn rename_path(
+    state: State<'_, AppState>,
+    path: String,
+    new_name: String,
+    frn: Option<String>,
+) -> Result<String, String> {
     let new_name = new_name.trim();
     if new_name.is_empty() {
         return Err("名称不能为空".into());
@@ -765,6 +868,20 @@ fn rename_path(path: String, new_name: String) -> Result<String, String> {
         return Err(format!("同名项已存在：{new_name}"));
     }
     std::fs::rename(src, &dst).map_err(|e| format!("重命名失败：{e}"))?;
+    // 索引同步（frn 提供时）：store 改 name + 内存索引原地改名
+    if let Some(f) = frn.and_then(|s| s.parse::<u64>().ok()) {
+        {
+            let guard = state.store.lock().unwrap();
+            if let Some(st) = guard.as_ref() {
+                if let Ok(Some(mut row)) = st.get(f) {
+                    row.name = new_name.to_string();
+                    let _ = st.upsert(&row);
+                }
+            }
+        }
+        let wide: Vec<u16> = new_name.encode_utf16().collect();
+        state.idx.write().unwrap().rename(f, &wide);
+    }
     Ok(dst.to_string_lossy().to_string())
 }
 
