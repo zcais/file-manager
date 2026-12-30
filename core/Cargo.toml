@@ -1,8 +1,9 @@
-[workspace]
+﻿[workspace]
 resolver = "2"
-members = ["crates/spike-usn", "crates/store", "crates/monitor", "crates/versioning", "crates/dedupe"]
-# app-tauri（web/src-tauri）为独立 workspace——不在 core 树内（目录层级所致），依赖走 path 引用 core crates
+members = [
+    "crates/pinyin-spike","crates/spike-usn", "crates/store", "crates/monitor", "crates/versioning", "crates/dedupe"]
+# app-tauri锛坵eb/src-tauri锛変负鐙珛 workspace鈥斺€斾笉鍦?core 鏍戝唴锛堢洰褰曞眰绾ф墍鑷达級锛屼緷璧栬蛋 path 寮曠敤 core crates
 
-# spike 阶段：依赖包开 O1（检索性能不失真），本包保持快速编译
-[profile.dev.package."*"]
+# spike 闃舵锛氫緷璧栧寘寮€ O1锛堟绱㈡€ц兘涓嶅け鐪燂級锛屾湰鍖呬繚鎸佸揩閫熺紪璇?[profile.dev.package."*"]
 opt-level = 1
+

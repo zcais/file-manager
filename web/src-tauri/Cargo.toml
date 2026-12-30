@@ -21,3 +21,4 @@ store = { path = "../../core/crates/store" }
 versioning = { path = "../../core/crates/versioning" }
 dedupe = { path = "../../core/crates/dedupe" }
 rayon = "1.10"
+pinyin = "0.10"

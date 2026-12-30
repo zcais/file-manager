@@ -47,6 +47,10 @@
           <el-switch v-model="pinyin" />
           <span class="text-xs text-gray-400">开启后内存 +400MB（千万级）</span>
         </div>
+        <div v-if="pinyinDirty" class="flex items-center gap-2 text-xs">
+          <span class="text-[color:var(--warn)]">拼音设置已变更：需重建索引生效。</span>
+          <el-button size="small" type="primary" @click="applyPinyin">保存并重建</el-button>
+        </div>
         <div class="flex items-center gap-3">
           <span class="w-44 text-sm">结果排序默认</span>
           <el-radio-group v-model="sort" size="small">
@@ -150,7 +154,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, inject, ref, type Ref } from 'vue'
+import { computed, inject, ref, watch, onMounted, type Ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Plus } from '@element-plus/icons-vue'
 import { api } from '../api'
@@ -158,8 +162,39 @@ import { api } from '../api'
 const vols = ref(['C', 'D', 'E'])
 const tray = ref(true)
 const pinyin = ref(true)
+const pinyinBase = ref(true)
+const pinyinDirty = ref(false)
 const sort = ref('relevant')
 const quota = ref(20)
+
+// 拼音开关（M2）：读后端持久化；变更提示需重建
+watch(pinyin, (v) => {
+  pinyinDirty.value = v !== pinyinBase.value
+})
+async function applyPinyin() {
+  try {
+    await api.pinyinSet(pinyin.value)
+    pinyinBase.value = pinyin.value
+    pinyinDirty.value = false
+  } catch (e) {
+    ElMessage.error('保存失败：' + e)
+    return
+  }
+  // 保存后直接重建（开关必须重建才生效）
+  try {
+    await api.rebuild()
+    buildState.value.busy = true
+    ElMessage.success(pinyin.value ? '已开启，建库中…' : '已关闭，建库中…')
+  } catch (e) {
+    ElMessage.warning(String(e))
+  }
+}
+onMounted(async () => {
+  try {
+    pinyinBase.value = await api.pinyinGet()
+    pinyin.value = pinyinBase.value
+  } catch { /* 后端不可用时保持默认 */ }
+})
 const excludes = ref<string[]>([])
 const newRule = ref('')
 const excludeDirty = ref(false)
@@ -216,7 +251,7 @@ async function rebuild() {
 }
 
 /* ---------- 版本库（T6）：受管目录真实配置 + 快照库统计 ---------- */
-import { onMounted, nextTick } from 'vue'
+import { nextTick } from 'vue'
 import type { VersionStats } from '../api'
 const versionStats = ref<Partial<VersionStats>>({})
 const managedDirs = ref<string[]>([])

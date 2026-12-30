@@ -44,6 +44,11 @@ struct MemoryIndex {
     starts: Vec<u32>, // starts[i] = 第 i 个名字起始偏移（+末尾哨兵）
     entries: Vec<Entry>,
     frn_idx: Vec<(u64, u32)>, // 排序数组 + 二分（键=frn_key）
+    // FR-02·拼音检索（M2）：平行 arena；开关关闭时为空
+    py_full: Vec<u8>,
+    py_init: Vec<u8>,
+    py_starts: Vec<u32>,
+    py_search: bool,
 }
 
 impl Default for MemoryIndex {
@@ -59,15 +64,48 @@ impl MemoryIndex {
             starts: vec![0],
             entries: Vec::new(),
             frn_idx: Vec::new(),
+            py_full: Vec::new(),
+            py_init: Vec::new(),
+            py_starts: vec![0],
+            py_search: false,
         }
+    }
+
+    /// 开关（建库前设置；开启后 add() 生成拼音串）
+    fn set_pinyin(&mut self, on: bool) {
+        self.py_search = on;
+    }
+
+    /// 名字的拼音串：(全拼, 首字母)，全小写；非汉字原样保留
+    /// pinyin 0.10 静态单读音（多音字误差已知，如 重庆→zhongqing；汉字原文匹配不受影响）
+    fn pinyin_of(name: &str) -> (String, String) {
+        use pinyin::ToPinyin;
+        let mut full = String::with_capacity(name.len() * 3);
+        let mut initials = String::with_capacity(name.len());
+        for ch in name.chars() {
+            match ch.to_pinyin() {
+                Some(py) => {
+                    full.push_str(py.plain());
+                    initials.push_str(py.first_letter());
+                }
+                None => {
+                    full.push(ch);
+                    initials.push(ch);
+                }
+            }
+        }
+        (full.to_lowercase(), initials.to_lowercase())
     }
 
     fn add(&mut self, vol: u8, frn: u64, parent: u64, name: &[u16], is_dir: bool) {
         let off = self.names.len() as u32;
+        let mut name_s = String::with_capacity(name.len() * 2);
         for &c in name {
             let mut buf = [0u8; 4];
             let s = char::from_u32(c as u32).unwrap_or('\u{FFFD}');
-            self.names.extend_from_slice(s.encode_utf8(&mut buf).as_bytes());
+            let enc = s.encode_utf8(&mut buf);
+            self.names.extend_from_slice(enc.as_bytes());
+            name_s.push_str(enc);
         }
         // starts[i] = 第 i 个名字的起始偏移（ends 与下一项起始重合，末尾哨兵由 finalize 补）
         let start_idx = self.entries.len();
@@ -85,12 +123,24 @@ impl MemoryIndex {
             is_dir,
         });
         self.frn_idx.push((frn_key(vol, frn), idx));
+        // 拼音段：与 starts 严格锁步（每次 add 各推一段，序号永远平行）
+        if self.py_search {
+            let pidx = self.py_starts.len() - 1;
+            let (full, initials) = Self::pinyin_of(&name_s);
+            self.py_starts[pidx] = self.py_full.len() as u32;
+            self.py_full.extend_from_slice(full.as_bytes());
+            self.py_init.extend_from_slice(initials.as_bytes());
+            self.py_starts.push(self.py_full.len() as u32);
+        }
     }
 
     fn finalize(&mut self) {
         // 不变式由 add() 维护：starts.len() == entries.len() + 1（末项即名字区总长哨兵）
         debug_assert_eq!(self.starts.len(), self.entries.len() + 1);
         self.frn_idx.sort_unstable_by_key(|e| e.0);
+        if self.py_search {
+            debug_assert_eq!(self.py_starts.len(), self.entries.len() + 1);
+        }
     }
 
     /// FR-09 删除同步：墓碑标记（frn=u64::MAX 使二分失效即不可检索）。
@@ -112,44 +162,28 @@ impl MemoryIndex {
             return;
         };
         let e_idx = self.frn_idx[i].1 as usize;
-        let (s, e_) = {
-            let off = self.entries[e_idx].name_off as usize;
-            (self.starts[off] as usize, self.starts[off + 1] as usize)
-        };
+        // 统一「追加+指向」：names 与 py 平行 arena 各推一段（锁步），旧空间留待压实
         let mut buf = [0u8; 4];
-        let new_bytes_len: usize = new_name
-            .iter()
-            .map(|&c| char::from_u32(c as u32).unwrap_or('\u{FFFD}').encode_utf8(&mut buf).len())
-            .sum();
-        let old_len = e_ - s;
-        if new_bytes_len <= old_len {
-            // 原地覆写（新名短于旧名：尾部余量填 0 长度不变，starts 不动）
-            let mut pos = s;
-            for &c in new_name {
-                let ch = char::from_u32(c as u32).unwrap_or('\u{FFFD}');
-                let enc = ch.encode_utf8(&mut buf).as_bytes();
-                self.names[pos..pos + enc.len()].copy_from_slice(enc);
-                pos += enc.len();
-            }
-            for b in &mut self.names[pos..e_] {
-                *b = 0;
-            }
-        } else {
-            // 新名更长：追加到 arena 尾部，改指向（旧空间留待压实）
-            let off = self.names.len() as u32;
-            for &c in new_name {
-                let ch = char::from_u32(c as u32).unwrap_or('\u{FFFD}');
-                let enc = ch.encode_utf8(&mut buf).as_bytes();
-                self.names.extend_from_slice(enc);
-            }
-            // starts 追加新长度并让 name_off 指向新段
-            let start_idx = self.entries.len();
-            if self.starts.len() == start_idx + 1 {
-                self.starts[start_idx] = off;
-            }
-            self.starts.push(self.names.len() as u32);
-            self.entries[e_idx].name_off = start_idx as u32;
-            self.entries[e_idx].name_len = (self.names.len() as u32 - off) as u16;
+        let slot = self.starts.len() - 1; // 哨兵槽=本次起始
+        let off = self.names.len() as u32;
+        let mut name_s = String::with_capacity(new_name.len() * 2);
+        for &c in new_name {
+            let ch = char::from_u32(c as u32).unwrap_or('\u{FFFD}');
+            let enc = ch.encode_utf8(&mut buf);
+            self.names.extend_from_slice(enc.as_bytes());
+            name_s.push_str(enc);
+        }
+        self.starts[slot] = off;
+        self.starts.push(self.names.len() as u32);
+        self.entries[e_idx].name_off = slot as u32;
+        self.entries[e_idx].name_len = (self.names.len() as u32 - off) as u16;
+        if self.py_search {
+            let pslot = self.py_starts.len() - 1;
+            let (full, initials) = Self::pinyin_of(&name_s);
+            self.py_starts[pslot] = self.py_full.len() as u32;
+            self.py_full.extend_from_slice(full.as_bytes());
+            self.py_init.extend_from_slice(initials.as_bytes());
+            self.py_starts.push(self.py_full.len() as u32);
         }
     }
 
@@ -191,6 +225,7 @@ impl MemoryIndex {
         if q.is_empty() {
             return (Vec::new(), 0);
         }
+        let py_ok = self.py_search && self.py_starts.len() == self.entries.len() + 1;
         let quota = Arc::new(AtomicUsize::new(limit));
         let hits: Mutex<Vec<Hit>> = Mutex::new(Vec::new());
         let total = AtomicUsize::new(0);
@@ -202,11 +237,22 @@ impl MemoryIndex {
             let s = self.starts[e.name_off as usize] as usize;
             let en = self.starts[e.name_off as usize + 1] as usize;
             let name = std::str::from_utf8(&self.names[s..en]).unwrap_or("");
-            let matched = if name.is_char_boundary(0) {
+            let mut matched = if name.is_char_boundary(0) {
                 name.to_lowercase().contains(&q)
             } else {
                 false
             };
+            // 拼音兜底：全拼或首字母命中（py_starts 序号 == name_off，锁步不变式）
+            if !matched && py_ok {
+                let pi = e.name_off as usize;
+                let ps = self.py_starts[pi] as usize;
+                let pe = self.py_starts[pi + 1] as usize;
+                if ps < pe {
+                    let full = std::str::from_utf8(&self.py_full[ps..pe]).unwrap_or("");
+                    let init = std::str::from_utf8(&self.py_init[ps..pe]).unwrap_or("");
+                    matched = full.contains(&q) || init.contains(&q);
+                }
+            }
             if matched {
                 total.fetch_add(1, Ordering::Relaxed);
                 if quota.fetch_sub(1, Ordering::Relaxed) > 0 {
@@ -662,6 +708,32 @@ fn path_excluded(excludes: &[String], path: &str) -> bool {
         }
     }
     false
+}
+
+#[tauri::command]
+/// 拼音检索开关（M2）：pinyin_search.json 持久化；改动需重建索引生效
+fn pinyin_flag_path() -> String {
+    format!(
+        "{}\\filemanager\\pinyin_search.json",
+        std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())
+    )
+}
+fn pinyin_enabled() -> bool {
+    std::fs::read_to_string(pinyin_flag_path())
+        .map(|s| s.trim() == "true")
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn pinyin_get() -> bool {
+    pinyin_enabled()
+}
+
+#[tauri::command]
+fn pinyin_set(on: bool) -> Result<(), String> {
+    let dir = std::path::Path::new(&pinyin_flag_path()).parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    std::fs::write(pinyin_flag_path(), if on { "true" } else { "false" }).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1176,6 +1248,11 @@ fn rebuild_index(app: AppHandle, state: State<'_, AppState>) -> Result<String, S
         // 线程内私有索引（不在建库过程中触碰主状态锁——16:10 BEX64 崩溃根因：
         // 建库线程与监听线程/前端 invoke 竞争 RwLock/Mutex，panicked 后 fail-fast）
         let mut new_idx = MemoryIndex::new();
+        let py_on = pinyin_enabled();
+        new_idx.set_pinyin(py_on);
+        if py_on {
+            app_log("rebuild: pinyin index ON");
+        }
         let mut rows_buf: Vec<store::Row> = Vec::with_capacity(50_000);
         let mut grand = 0usize;
         let mut route_used = "walk".to_string();
@@ -1655,8 +1732,10 @@ fn main() {
     });
     app_log(&format!("excludes: {} 条", excludes.len()));
 
+    let mut boot_idx = MemoryIndex::new();
+    boot_idx.set_pinyin(pinyin_enabled());
     let state = AppState {
-        idx: RwLock::new(MemoryIndex::new()),
+        idx: RwLock::new(boot_idx),
         store: Mutex::new(None),
         volumes: Mutex::new(Vec::new()),
         volume: Mutex::new(volume.clone()),
@@ -1679,6 +1758,8 @@ fn main() {
             path_of,
             resolve_path,
             resolve_path_chain,
+            pinyin_get,
+            pinyin_set,
             excludes_get,
             excludes_set,
             index_status,
