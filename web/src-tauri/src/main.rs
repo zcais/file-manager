@@ -15,6 +15,8 @@ use std::time::Instant;
 use store::Store;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+mod search_syntax;
+
 // ---------- 内存索引（T2 已验证结构：arena 名字区 + 24B 记录 + frn 排序数组） ----------
 
 #[derive(Clone, Serialize)]
@@ -399,7 +401,11 @@ fn heal_size_mtime(
 #[tauri::command]
 fn search_files(state: State<'_, AppState>, query: String, limit: Option<usize>) -> Vec<Hit> {
     let volumes = state.volumes.lock().unwrap().clone();
-    let (mut hits, _total) = state.idx.read().unwrap().search(&query, limit.unwrap_or(200));
+    // FR-15：拆出过滤器与纯文本（纯文本走三路匹配，过滤器后置筛选）
+    let parsed = search_syntax::parse(&query);
+    // 过滤语义下超采样：先多取 3 倍候选，过滤后截到 limit（避免结果过少）
+    let fetch = if parsed.filters.is_empty() { limit.unwrap_or(200) } else { limit.unwrap_or(200) * 3 };
+    let (mut hits, _total) = state.idx.read().unwrap().search(&parsed.text, fetch);
     {
         let idx = state.idx.read().unwrap();
         let guard = state.store.lock().unwrap();
@@ -434,6 +440,23 @@ fn search_files(state: State<'_, AppState>, query: String, limit: Option<usize>)
                 }
             }
         }
+    }
+    // FR-15：过滤器后置筛选（size/mtime 已补齐；ext 从文件名取）
+    if !parsed.filters.is_empty() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        hits.retain(|h| {
+            search_syntax::matches(
+                &parsed.filters,
+                &h.name,
+                h.size,
+                h.mtime,
+                now,
+            )
+        });
+        hits.truncate(limit.unwrap_or(200));
     }
     hits
 }

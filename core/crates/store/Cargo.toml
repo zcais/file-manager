@@ -5,7 +5,12 @@ edition = "2021"
 
 [dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }
+monitor = { path = "../monitor" }
 
 [[bin]]
 name = "store-bench"
 path = "src/bin/store-bench.rs"
+
+[[bin]]
+name = "repair-db"
+path = "src/bin/repair-db.rs"
