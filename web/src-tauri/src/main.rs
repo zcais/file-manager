@@ -1771,6 +1771,8 @@ fn main() {
             // 多卷：打开 DB → 注册卷表（D: 必在；C:/E: 探测存在即注册）→ 每卷独立 vol_id/游标
             match Store::open(&db_path) {
                 Ok(st) => {
+                    // 连接先入 state 槽（下方注册循环要从槽借用；此前漏装导致 0 卷注册）
+                    app.state::<AppState>().store.lock().unwrap().replace(st);
                     // 卷注册：FM_VOLUME（默认 D:）必在；C:、E: 存在则注册（vol_id 按 0,1,2 分配）
                     let mut vols: Vec<String> = vec![volume.clone()];
                     for cand in ["C:", "E:"] {
