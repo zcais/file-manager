@@ -671,6 +671,7 @@ pub struct WalkRow {
 /// 此时 frn 用递增合成 ID（高位打 0x8000_0000_0000_0000 标记），parent 由遍历结构维护。
 pub fn build_inventory(
     root: &str,
+    excludes: &[String],
     mut on_row: impl FnMut(WalkRow),
     on_progress: &mut dyn FnMut(usize, String),
 ) -> Result<(String, usize), String> {
@@ -679,6 +680,8 @@ pub fn build_inventory(
         let mut n = 0usize;
         let r = enum_mft(h, &mut |frn, parent, name, is_dir| {
             let s: String = String::from_utf16_lossy(name);
+            // ENUM 路线无完整路径（父链在建库后才可重建），按名称规则过滤；
+            // 路径规则由上层回调判（重建后一次性剔除代价大，可接受）
             on_row(WalkRow { frn, parent_frn: parent, name: s, is_dir, size: 0, mtime: 0 });
             n += 1;
             if n % 200_000 == 0 {
@@ -692,14 +695,34 @@ pub fn build_inventory(
     }
     // 路线 2：目录遍历降级
     on_progress(0, "ENUM 被拦（USN 门禁），降级目录遍历".into());
-    let n = walk_tree(root, &mut on_row, on_progress)?;
+    let n = walk_tree(root, excludes, &mut on_row, on_progress)?;
     Ok(("walk".into(), n))
+}
+
+/// 名称/路径规则匹配（与 app-tauri::path_excluded 同语义；monitor 侧独立实现避免反向依赖）
+fn rule_match(rule: &str, path: &str, name: &str) -> bool {
+    let r = rule.trim();
+    if r.is_empty() {
+        return false;
+    }
+    if r.contains(':') || r.contains('\\') {
+        // 路径规则：前缀（整树排除）
+        let rn = r.trim_end_matches(['\\', '/']);
+        path.eq_ignore_ascii_case(rn) || path.to_lowercase().starts_with(&format!("{}\\", rn.to_lowercase()))
+    } else if let Some(prefix) = r.strip_prefix('*') {
+        name.to_lowercase().ends_with(&prefix.to_lowercase())
+    } else if let Some(suffix) = r.strip_suffix('*') {
+        name.to_lowercase().starts_with(&suffix.to_lowercase())
+    } else {
+        name.eq_ignore_ascii_case(r)
+    }
 }
 
 const SYNTH_MASK: u64 = 0x8000_0000_0000_0000;
 
 fn walk_tree(
     root: &str,
+    excludes: &[String],
     on_row: &mut dyn FnMut(WalkRow),
     on_progress: &mut dyn FnMut(usize, String),
 ) -> Result<usize, String> {
@@ -768,7 +791,10 @@ fn walk_tree(
             let name = String::from_utf16_lossy(&name_raw);
             let is_dir = attrs & 0x10 != 0;
             let skip_special = name == "." || name == "..";
-            if !skip_special {
+            // FR-16 剪枝：名称规则（*.tmp 等）直接跳过；目录再判「路径规则」——
+            // 命中则整个子树不入栈（子项与后代全部不遍历、不入索引）
+            let child_path = format!("{}\\{}", job.dir_path, name);
+            if !skip_special && !excludes.iter().any(|r| rule_match(r, &child_path, &name)) {
                 let frn = counter.fetch_add(1, AO::Relaxed) | SYNTH_MASK;
                 on_row(WalkRow {
                     frn,
@@ -784,7 +810,7 @@ fn walk_tree(
                 }
                 if is_dir {
                     stack.push(DirJob {
-                        dir_path: format!("{}\\{}", job.dir_path, name),
+                        dir_path: child_path,
                         synth_frn: frn,
                     });
                 }

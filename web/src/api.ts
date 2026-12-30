@@ -47,6 +47,8 @@ export const api = {
     invoke<{ frn: string; name: string }[]>("resolve_path_chain", { path }),
   status: () => invoke<IndexStatus>("index_status"),
   rebuild: () => invoke<string>("rebuild_index"),
+  excludesGet: () => invoke<string[]>("excludes_get"),
+  excludesSet: (rules: string[]) => invoke<number>("excludes_set", { rules }),
   // ---- 版本管理（T6）----
   versionListSnapshots: () => invoke<SnapshotInfo[]>("version_list_snapshots"),
   versionListFiles: (limit = 200) =>

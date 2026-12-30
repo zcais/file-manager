@@ -225,6 +225,8 @@ struct AppState {
     versions_root: Mutex<String>,
     // 受管目录（自动快照范围），设置页可改；启动时读 FM_MANAGED_DIRS（分号分隔）
     managed_dirs: Mutex<Vec<String>>,
+    // FR-16 排除规则：目录前缀（D:\VM）或通配符（*.tmp、$RECYCLE.BIN）；建库+监听双重过滤
+    excludes: Mutex<Vec<String>>,
     // 自动快照防抖：frn → 上次入队时刻；500ms 窗口内的重复 Modified 不重复快照
     debounce: Mutex<std::collections::HashMap<u64, std::time::Instant>>,
     // 自动快照任务队列（独立线程消费，不阻塞监听线程）
@@ -535,6 +537,82 @@ fn version_stats(state: State<'_, AppState>) -> Result<VersionStats, String> {
         root: state.versions_root.lock().unwrap().clone(),
         managed_dirs: state.managed_dirs.lock().unwrap().clone(),
     })
+}
+
+// ---------- FR-16 排除规则 ----------
+
+/// 通配符匹配（仅支持前缀 * 与后缀 *：*.tmp、$RECYCLE.BIN* 等，够用且 O(n)）
+fn rule_match_ex(pattern: &str, text: &str) -> bool {
+    let p = pattern.trim();
+    if let Some(prefix) = p.strip_prefix('*') {
+        return text.to_lowercase().ends_with(&prefix.to_lowercase());
+    }
+    if let Some(suffix) = p.strip_suffix('*') {
+        return text.to_lowercase().starts_with(&suffix.to_lowercase());
+    }
+    text.eq_ignore_ascii_case(p)
+}
+
+/// 通配符匹配（仅支持前缀 * 与后缀 *：*.tmp、$RECYCLE.BIN* 等，够用且 O(n)）
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    if let Some(prefix) = pattern.strip_prefix('*') {
+        return text.to_lowercase().ends_with(&prefix.to_lowercase());
+    }
+    if let Some(suffix) = pattern.strip_suffix('*') {
+        return text.to_lowercase().starts_with(&suffix.to_lowercase());
+    }
+    text.eq_ignore_ascii_case(pattern)
+}
+
+/// 路径是否命中排除规则：目录前缀（含 : 或 \ 视为路径规则）或名称通配符
+fn path_excluded(excludes: &[String], path: &str) -> bool {
+    let p_norm = path.trim_end_matches(['\\', '/']);
+    let name = p_norm.rsplit(['\\', '/']).next().unwrap_or(p_norm);
+    for rule in excludes {
+        let r = rule.trim();
+        if r.is_empty() {
+            continue;
+        }
+        if r.contains(':') || r.contains('\\') {
+            // 路径规则：前缀匹配（排除整个子树）
+            let rn = r.trim_end_matches(['\\', '/']);
+            if p_norm.eq_ignore_ascii_case(rn) || p_norm.to_lowercase().starts_with(&format!("{}\\", rn.to_lowercase())) {
+                return true;
+            }
+        } else {
+            // 名称/通配符规则：匹配文件名段
+            if wildcard_match(r, name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[tauri::command]
+fn excludes_get(state: State<'_, AppState>) -> Vec<String> {
+    state.excludes.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn excludes_set(state: State<'_, AppState>, rules: Vec<String>) -> Result<usize, String> {
+    let cleaned: Vec<String> = rules
+        .iter()
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .collect();
+    let n = cleaned.len();
+    let json = serde_json::to_string(&cleaned).map_err(|e| e.to_string())?;
+    *state.excludes.lock().unwrap() = cleaned;
+    let cfg_path = format!(
+        "{}\\filemanager\\excludes.json",
+        std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())
+    );
+    if let Some(dir) = std::path::Path::new(&cfg_path).parent() {
+        std::fs::create_dir_all(dir).ok();
+    }
+    std::fs::write(&cfg_path, json).map_err(|e| format!("配置写入失败：{e}"))?;
+    Ok(n)
 }
 
 /// 设置页改受管目录：全量替换（前端 localStorage 持久 + 后端热更新）
@@ -975,6 +1053,8 @@ pub fn app_log(msg: &str) {
 fn rebuild_index(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
     let volume = state.volume.lock().unwrap().clone();
     let db_path = state.db_path.lock().unwrap().clone();
+    // FR-16 排除规则快照在 spawn 前取（State<'_> 不能跨线程借用）
+    let excludes_snapshot = state.excludes.lock().unwrap().clone();
     // 防重入：已在建库时直接拒绝（前端按钮置灰由 busy 事件控制）
     if REBUILDING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return Err("建库已在进行中".into());
@@ -1007,6 +1087,7 @@ fn rebuild_index(app: AppHandle, state: State<'_, AppState>) -> Result<String, S
         let volume_root = volume.clone();
         let r = monitor::build_inventory(
             &volume_root,
+            &excludes_snapshot,
             |row| {
                 let wide: Vec<u16> = row.name.encode_utf16().collect();
                 new_idx.add(row.frn, row.parent_frn, &wide, row.is_dir);
@@ -1154,6 +1235,54 @@ fn spawn_monitor(
                 Ok((changes, next_usn)) => {
                     js.next_usn = next_usn;
                     if !changes.is_empty() {
+                        // FR-16：排除规则快照（监听线程持有）——排除路径的变更不进索引/不落库
+                        let app_state = app.state::<AppState>();
+                        let excludes_snap = app_state.excludes.lock().unwrap().clone();
+                        let changes: Vec<Change> = {
+                            let idx = app_state.idx.read().unwrap();
+                            changes
+                                .into_iter()
+                                .filter(|c| {
+                                    let (frn, parent, name) = match c {
+                                        Change::Created { frn, parent, name, .. }
+                                        | Change::Renamed { frn, parent, new: name, .. }
+                                        | Change::Modified { frn, parent, name, .. } => (*frn, *parent, name.clone()),
+                                        Change::Deleted { frn, parent, name, .. } => (*frn, *parent, name.clone()),
+                                        Change::JournalWrap => return false,
+                                    };
+                                    // 名称规则直接判；路径规则用父链重建（父在索引则可拼）
+                                    let name_hit = excludes_snap.iter().any(|r| {
+                                        let r = r.trim();
+                                        !r.contains(':') && !r.contains('\\') && rule_match_ex(r, &name)
+                                    });
+                                    if name_hit {
+                                        return false;
+                                    }
+                                    if let Some(pp) = idx.path_of(parent) {
+                                        let full = format!("{}\\{}", pp, name);
+                                        let path_hit = excludes_snap
+                                            .iter()
+                                            .any(|r| {
+                                                let r = r.trim();
+                                                (r.contains(':') || r.contains('\\')) && rule_match_ex(r, &full)
+                                            });
+                                        if path_hit {
+                                            return false;
+                                        }
+                                    }
+                                    true
+                                })
+                                .collect()
+                        };
+                        if changes.is_empty() {
+                            // 全被过滤也要推进游标
+                            let guard = app_state.store.lock().unwrap();
+                            if let Some(st) = guard.as_ref() {
+                                let _ = st.set_cursor(js.journal_id, js.next_usn);
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(300));
+                            continue;
+                        }
                         // 建库期间跳过内存索引更新（避免与建库线程的完成交换锁竞争；
                         // 建库完成时索引已含当时快照，期间的变更由下一轮全量或增量补偿）
                         if !REBUILDING.load(Ordering::SeqCst) {
@@ -1397,6 +1526,23 @@ fn main() {
     if !managed_dirs.is_empty() {
         app_log(&format!("managed_dirs: {} 条（{}）", managed_dirs.len(), managed_dirs.join("; ")));
     }
+    // FR-16 排除规则：excludes.json（设置页写入）兜底默认集
+    let excludes: Vec<String> = std::fs::read_to_string(format!(
+        "{}\\filemanager\\excludes.json",
+        std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())
+    ))
+    .ok()
+    .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+    .unwrap_or_else(|| {
+        // 默认排除集（不污染常见垃圾：回收站/系统临时/包管理缓存）
+        [
+            "$RECYCLE.BIN", "System Volume Information", "*.tmp", "~$*",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    });
+    app_log(&format!("excludes: {} 条", excludes.len()));
 
     let state = AppState {
         idx: RwLock::new(MemoryIndex::new()),
@@ -1406,6 +1552,7 @@ fn main() {
         versions: Mutex::new(None),
         versions_root: Mutex::new(versions_root.clone()),
         managed_dirs: Mutex::new(managed_dirs),
+        excludes: Mutex::new(excludes),
         debounce: Mutex::new(std::collections::HashMap::new()),
         snap_tx: Mutex::new(None),
     };
@@ -1420,6 +1567,8 @@ fn main() {
             path_of,
             resolve_path,
             resolve_path_chain,
+            excludes_get,
+            excludes_set,
             index_status,
             rebuild_index,
             version_list_snapshots,

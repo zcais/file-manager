@@ -27,9 +27,14 @@
         <div class="flex items-center gap-3">
           <span class="w-44 text-sm">排除目录</span>
           <div class="flex flex-wrap gap-1 items-center">
-            <el-tag v-for="r in excludes" :key="r" closable size="small" @close="excludes = excludes.filter((x) => x !== r)">{{ r }}</el-tag>
-            <el-input v-model="newRule" size="small" class="!w-40" placeholder="新增规则，如 D:\\VM" @keyup.enter="addRule" />
+            <el-tag v-for="r in excludes" :key="r" closable size="small" @close="removeExclude(r)">{{ r }}</el-tag>
+            <el-input v-model="newRule" size="small" class="!w-40" placeholder="目录 D:\VM 或 *.tmp" @keyup.enter="addExclude" />
+            <el-button size="small" @click="addExclude">添加</el-button>
           </div>
+        </div>
+        <div v-if="excludeDirty" class="flex items-center gap-2 text-xs">
+          <span class="text-[color:var(--warn)]">规则已变更：新规则对增量监听立即生效，存量数据需重建索引才会应用。</span>
+          <el-button size="small" type="primary" @click="rebuildAfterExcludes">立即重建</el-button>
         </div>
       </div>
     </el-card>
@@ -155,12 +160,43 @@ const tray = ref(true)
 const pinyin = ref(true)
 const sort = ref('relevant')
 const quota = ref(20)
-const excludes = ref(['C:\\Windows', '$RECYCLE.BIN', '*.tmp', 'D:\\VM'])
+const excludes = ref<string[]>([])
 const newRule = ref('')
-function addRule() {
-  if (newRule.value) {
-    excludes.value.push(newRule.value)
+const excludeDirty = ref(false)
+const excludeBase = ref<string>('')
+
+async function persistExcludes() {
+  try {
+    await api.excludesSet(excludes.value)
+    excludeBase.value = JSON.stringify(excludes.value)
+    excludeDirty.value = excludeBase.value !== JSON.stringify(excludes.value) // 恒 false，保持语义清晰
+  } catch (e) {
+    ElMessage.warning(String(e))
+  }
+}
+async function addExclude() {
+  const r = newRule.value.trim()
+  if (!r || excludes.value.includes(r)) {
     newRule.value = ''
+    return
+  }
+  excludes.value.push(r)
+  newRule.value = ''
+  await persistExcludes()
+  excludeDirty.value = true
+}
+async function removeExclude(r: string) {
+  excludes.value = excludes.value.filter((x) => x !== r)
+  await persistExcludes()
+  excludeDirty.value = true
+}
+async function rebuildAfterExcludes() {
+  excludeDirty.value = false
+  try {
+    await api.rebuild()
+    buildState.value.busy = true
+  } catch (e) {
+    ElMessage.warning(String(e))
   }
 }
 
@@ -196,6 +232,11 @@ onMounted(async () => {
     const saved = localStorage.getItem('fm.managed_dirs')
     managedDirs.value = saved ? JSON.parse(saved) : st.managed_dirs ?? []
   } catch { /* 快照库未就绪：保持空态 */ }
+  // FR-16：排除规则从后端加载（excludes.json 或默认集）
+  try {
+    excludes.value = await api.excludesGet()
+    excludeBase.value = JSON.stringify(excludes.value)
+  } catch { /* 默认空 */ }
 })
 
 function persistManaged() {
