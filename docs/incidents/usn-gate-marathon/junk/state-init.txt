@@ -1,0 +1,23 @@
+﻿
+struct AppState {
+    idx: RwLock<MemoryIndex>,
+    store: Mutex<Option<Store>>,
+    volume: Mutex<String>,
+    db_path: Mutex<String>,
+    // 版本管理（T6）：快照库独立于索引库——只追加，绝不被 rebuild 冲掉
+    versions: Mutex<Option<versioning::Versions>>,
+    versions_root: Mutex<String>,
+    // 受管目录（自动快照范围），设置页可改；启动时读 FM_MANAGED_DIRS（分号分隔）
+    managed_dirs: Mutex<Vec<String>>,
+    // FR-16 排除规则：目录前缀（D:\VM）或通配符（*.tmp、$RECYCLE.BIN）；建库+监听双重过滤
+    excludes: Mutex<Vec<String>>,
+    // 自动快照防抖：frn → 上次入队时刻；500ms 窗口内的重复 Modified 不重复快照
+    debounce: Mutex<std::collections::HashMap<u64, std::time::Instant>>,
+    // 自动快照任务队列（独立线程消费，不阻塞监听线程）
+    snap_tx: Mutex<Option<std::sync::mpsc::Sender<PathBuf>>>,
+}
+
+static VERSION_DEBOUNCE_MS: u64 = 500;
+
+fn managed_contains(managed: &[String], volume: &str, path: &Path) -> bool {
+    let ps = path.to_string_lossy();

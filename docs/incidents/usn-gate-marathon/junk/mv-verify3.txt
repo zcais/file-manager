@@ -1,0 +1,27 @@
+﻿[10:10:43] === app start pid=34132 ===
+[10:10:43] managed_dirs: 1 条（D:\文件管理系统\temp_files）
+[10:10:43] excludes: 4 条
+[10:10:44] volumes: 2 个已注册（0=D:, 1=C:）
+[10:10:44] versions: store ready at C:\Users\10588\AppData\Local\filemanager\versions
+[10:10:46] monitor: started journal=0x1dd38e30dd462f8 next_usn=22741516288
+[10:10:46] monitor: started journal=0x1db99fdeb6cf4c5 next_usn=1566746376
+[10:10:46] version: batch total=2926 mod=8 created=1335 renamed=1195 deleted=388 other=0
+[10:10:46] version: batch total=495 mod=5 created=350 renamed=43 deleted=97 other=0
+[10:10:46] version: parent lookup miss parent=0x00040000000C1809 name=WPS云盘
+[10:10:46] version: parent lookup miss parent=0x000A000000003CE0 name=国网山东电力-基于信通一体化平台的多场景越权漏洞挖掘及处置验证-微服务微应用_详细设计说明书.doc
+[10:10:46] version: parent lookup miss parent=0x00040000000C1809 name=WPS云盘
+[10:10:46] version: parent lookup miss parent=0x000A000000003CE0 name=国网山东电力-基于信通一体化平台的多场景越权漏洞挖掘及处置验证-微服务微应用_详细设计说明书.doc
+[10:10:47] version: parent lookup miss parent=0x00040000000C1809 name=WPS云盘
+[10:10:47] version: parent lookup miss parent=0x00010000000982F3 name=国网山东电力-基于信通一体化平台的多场景越权漏洞挖掘及处置验证-微服务微应用项目_详细设计说明书.docx
+[10:10:47] version: parent lookup miss parent=0x00040000000C1809 name=WPS企业云盘
+[10:10:47] version: parent lookup miss parent=0x00010000000982F3 name=国网山东电力-基于信通一体化平台的多场景越权漏洞挖掘及处置验证-微服务微应用项目_详细设计说明书.docx
+[10:10:47] version: parent lookup miss parent=0x00040000000C1809 name=WPS企业云盘
+[10:10:47] version: parent lookup miss parent=0x000100000009674A name=01国网山东电力信息通信公司-基于统一作战平台的监测分析与封禁处置-微服务微应用项目_数字化架构遵从度审查情况说明.pdf
+[10:10:47] version: parent lookup miss parent=0x00040000000C1809 name=WPS企业云盘
+[10:10:48] version: parent lookup miss parent=0x00040000000C1809 name=WPS企业云盘
+[10:10:48] version: batch total=13 mod=0 created=0 renamed=13 deleted=0 other=0
+[10:10:48] version: parent lookup miss parent=0x000800000015B943 name=国网山东电力-基于信通一体化管理平台的越权访问漏洞智能分析-微服务微应用项目_合同.pdf
+[10:10:49] version: batch total=7660 mod=4 created=3589 renamed=2918 deleted=1149 other=0
+[10:10:49] version: parent lookup miss parent=0x000800000015B943 name=国网山东电力-基于信通一体化管理平台的越权访问漏洞智能分析-微服务微应用项目_合同.pdf
+[10:10:49] version: parent lookup miss parent=0x000A000000003E17 name=OneDrive
+[10:10:50] version: parent lookup miss parent=0x000A000000003E17 name=OneDrive

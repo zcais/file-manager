@@ -1,0 +1,49 @@
+﻿    snapshot_id: i64,
+    captured: usize,
+    skipped: usize,
+    new_blobs: usize,
+    reused_blobs: usize,
+    total_bytes: u64,
+    seconds: f64,
+}
+
+/// 立即快照（手动触发）。paths 为绝对路径数组（文件或目录）。
+#[tauri::command]
+fn version_snapshot_now(state: State<'_, AppState>, paths: Vec<String>) -> Result<SnapReportDto, String> {
+    let guard = state.versions.lock().unwrap();
+    let v = guard.as_ref().ok_or("快照库未就绪")?;
+    let volume = state.volume.lock().unwrap().clone();
+    let root = format!("{}\\", volume.trim_end_matches(['\\', ':']));
+    let pbs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    let root_path = PathBuf::from(&root);
+    let rep = v
+        .snapshot(&root_path, &pbs, "manual", &|_p| None)
+        .map_err(|e| e.to_string())?;
+    app_log(&format!("version: manual snapshot #{} captured={} skipped={}", rep.snapshot_id, rep.captured, rep.skipped));
+    Ok(SnapReportDto {
+        snapshot_id: rep.snapshot_id,
+        captured: rep.captured,
+        skipped: rep.skipped,
+        new_blobs: rep.new_blobs,
+        reused_blobs: rep.reused_blobs,
+        total_bytes: rep.total_bytes,
+        seconds: rep.seconds,
+    })
+}
+
+#[tauri::command]
+fn version_restore(state: State<'_, AppState>, version_id: i64, target: String) -> Result<String, String> {
+    let guard = state.versions.lock().unwrap();
+    let v = guard.as_ref().ok_or("快照库未就绪")?;
+    let volume = state.volume.lock().unwrap().clone();
+    let root = PathBuf::from(format!("{}\\", volume.trim_end_matches(['\\', ':'])));
+    let tp = PathBuf::from(&target);
+    let restored = v
+        .restore(&root, version_id, &tp, &|_p| None)
+        .map_err(|e| e)?;
+    app_log(&format!("version: restored v{version_id} -> {}", restored.display()));
+    Ok(restored.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn version_gc(state: State<'_, AppState>, dry_run: bool) -> Result<versioning::GcPreview, String> {

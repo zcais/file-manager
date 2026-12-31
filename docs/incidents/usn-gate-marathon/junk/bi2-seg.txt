@@ -1,0 +1,34 @@
+﻿/// 注：目录遍历路线拿不到真实 FRN（NTFS FRN 只能经 ENUM 或 OpenFileById 获取），
+/// 此时 frn 用递增合成 ID（高位打 0x8000_0000_0000_0000 标记），parent 由遍历结构维护。
+pub fn build_inventory(
+    root: &str,
+    mut on_row: impl FnMut(WalkRow),
+    on_progress: &mut dyn FnMut(usize, String),
+) -> Result<(String, usize), String> {
+    // 路线 1：ENUM
+    if let Ok(h) = open_volume(root) {
+        let mut n = 0usize;
+        let r = enum_mft(h, &mut |frn, parent, name, is_dir| {
+            let s: String = String::from_utf16_lossy(name);
+            on_row(WalkRow { frn, parent_frn: parent, name: s, is_dir, size: 0, mtime: 0 });
+            n += 1;
+            if n % 200_000 == 0 {
+                on_progress(n, format!("MFT 枚举 {n} 项"));
+            }
+        });
+        close_handle(h);
+        if r.is_ok() {
+            return Ok(("mft".into(), n));
+        }
+    }
+    // 路线 2：目录遍历降级
+    on_progress(0, "ENUM 被拦（USN 门禁），降级目录遍历".into());
+    let n = walk_tree(root, &mut on_row, on_progress)?;
+    Ok(("walk".into(), n))
+}
+
+const SYNTH_MASK: u64 = 0x8000_0000_0000_0000;
+
+fn walk_tree(
+    root: &str,
+    on_row: &mut dyn FnMut(WalkRow),

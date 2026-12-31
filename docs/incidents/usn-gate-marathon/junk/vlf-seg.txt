@@ -1,0 +1,19 @@
+﻿    let guard = state.versions.lock().unwrap();
+    let v = guard.as_ref().ok_or("快照库未就绪")?;
+    Ok(v.list_files(limit.unwrap_or(200))
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|g| FileGroupDto {
+            abs_path: g.abs_path,
+            version_count: g.version_count,
+            latest_at: g.latest_at,
+            latest_size: g.latest_size,
+            latest_hash: g.latest_hash,
+        })
+        .collect())
+}
+
+#[derive(serde::Serialize)]
+struct SnapReportDto {
+    snapshot_id: i64,
+    captured: usize,

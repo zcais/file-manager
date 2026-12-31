@@ -1,0 +1,26 @@
+﻿
+#[derive(serde::Serialize)]
+struct VersionStats {
+    snapshots: i64,
+    blobs: i64,
+    bytes: i64,
+    root: String,
+    managed_dirs: Vec<String>,
+}
+
+#[tauri::command]
+fn version_stats(state: State<'_, AppState>) -> Result<VersionStats, String> {
+    let guard = state.versions.lock().unwrap();
+    let v = guard.as_ref().ok_or("快照库未就绪")?;
+    let (snapshots, blobs, bytes) = v.stats().map_err(|e| e.to_string())?;
+    Ok(VersionStats {
+        snapshots,
+        blobs,
+        bytes,
+        root: state.versions_root.lock().unwrap().clone(),
+        managed_dirs: state.managed_dirs.lock().unwrap().clone(),
+    })
+}
+
+// ---------- FR-16 排除规则 ----------
+

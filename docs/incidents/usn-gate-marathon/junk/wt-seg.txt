@@ -1,0 +1,31 @@
+﻿        } else {
+            continue; // 其余 reason（属性变更等）忽略
+        };
+        changes.push(chg);
+    }
+    Ok((changes, next_usn))
+}
+
+pub fn close_handle(h: HANDLE) {
+    unsafe {
+        CloseHandle(h);
+    }
+}
+
+// ---------- 全量建库：ENUM 优先，被 USN 门禁拦时降级为目录遍历 ----------
+
+/// 一个文件/目录的建库行（遍历产物流式回调）
+pub struct WalkRow {
+    pub frn: u64,
+    pub parent_frn: u64,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,  // 遍历路线直接可得；MFT 路线无（标准 USN 记录不带 size）
+    pub mtime: u64, // Unix 秒；MFT 路线填 0（后续由增量/懒加载补）
+}
+
+/// 全量建库入口（带自动降级）：
+/// 1) ENUM_USN_DATA（最快，千万级 30s~2min；需管理员且未被门禁拦）
+/// 2) 失败 → 目录遍历（FindFirstFileEx 递归；FRN 由 OpenFileById 补齐——遍历无法直接拿 FRN 时用 0 占位）
+/// 返回 (路径, 行数)。回调逐行产出，上层负责写 store + 内存索引。
+///

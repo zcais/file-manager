@@ -1,0 +1,12 @@
+﻿
+Name              Length   
+----              ------   
+versions                   
+app.log           22676    
+index.db          200712192
+index.db-shm      32768    
+index.db-wal      4144752  
+index.db.lock     0        
+managed_dirs.json 36       
+
+

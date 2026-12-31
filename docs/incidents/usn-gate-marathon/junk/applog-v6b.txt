@@ -1,0 +1,6 @@
+﻿[08:50:18] rebuild: final bulk_insert done, finalizing index
+[08:50:18] rebuild: finalize done, swapping state
+[08:50:18] rebuild: old+tmp conns dropped, renaming db files
+[08:50:18] rebuild: db replaced=true, total 42.2s
+[08:50:18] rebuild: done event emitted
+[08:50:35] === app start pid=5776 ===

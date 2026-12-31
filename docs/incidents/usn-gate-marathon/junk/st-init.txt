@@ -1,0 +1,7 @@
+﻿    managed_dirs: Mutex<Vec<String>>,
+    // FR-16 排除规则：目录前缀（D:\VM）或通配符（*.tmp、$RECYCLE.BIN）；建库+监听双重过滤
+    excludes: Mutex<Vec<String>>,
+    // 自动快照防抖：frn → 上次入队时刻；500ms 窗口内的重复 Modified 不重复快照
+    debounce: Mutex<std::collections::HashMap<u64, std::time::Instant>>,
+    // 自动快照任务队列（独立线程消费，不阻塞监听线程）
+    snap_tx: Mutex<Option<std::sync::mpsc::Sender<PathBuf>>>,

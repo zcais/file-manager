@@ -1,0 +1,19 @@
+﻿                            for (i, root) in vols.iter().enumerate() {
+                                match st.ensure_volume(root) {
+                                    Ok(vid) => registry.push((i as u8, root.clone(), vid)),
+                                    Err(e) => app_log(&format!("volume: ensure {root} failed: {e}")),
+                                }
+                            }
+                        }
+                    }
+                    app_log(&format!(
+                        "volumes: {} 个已注册（{}）",
+                        registry.len(),
+                        registry.iter().map(|(v, r, _)| format!("{}={}", v, r)).collect::<Vec<_>>().join(", ")
+                    ));
+                    *app.state::<AppState>().volumes.lock().unwrap() = registry;
+                }
+                Err(e) => eprintln!("DB open failed: {e}"),
+            }
+            // 快照库（T6）：独立目录/独立 DB，打开失败不阻塞主流程（版本功能降级不可用）
+            {

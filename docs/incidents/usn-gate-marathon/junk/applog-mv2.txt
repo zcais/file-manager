@@ -1,0 +1,5 @@
+﻿[09:32:02] single-instance: another instance holds the lock, exiting
+[09:32:13] === app start pid=8136 ===
+[09:32:13] single-instance: another instance holds the lock, exiting
+[09:32:35] === app start pid=1236 ===
+[09:32:36] single-instance: another instance holds the lock, exiting

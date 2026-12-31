@@ -1,0 +1,16 @@
+﻿                } else if !main_gone {
+                    let _ = std::fs::rename(&old_path, &db_path);
+                    app_log("cold-start: rescue rename failed, using main db");
+                }
+            } else if std::path::Path::new(&building_done).exists() {
+                app_log("cold-start: done-marker present but building not larger than main, discarding stale marker");
+                let _ = std::fs::remove_file(&building_done);
+            } else if std::path::Path::new(&building_db).exists() {
+                app_log("cold-start: leftover .building has no done-marker, discarding (incomplete build)");
+                let _ = std::fs::remove_file(&building_db);
+                for suffix in ["-wal", "-shm"] {
+                    let _ = std::fs::remove_file(format!("{building_db}{suffix}"));
+                }
+            }
+            // 多卷：打开 DB → 注册卷表（D: 必在；C:/E: 探测存在即注册）→ 每卷独立 vol_id/游标
+            match Store::open(&db_path) {

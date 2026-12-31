@@ -1,0 +1,35 @@
+===== try detach sysdiag (expect denial, sanity check) ===== 
+
+分离失败，出现错误: 0x801f0010
+此时不要从卷分离筛选器。
+ 
+===== detach UCPD from C: and D: ===== 
+ 
+===== probe matrix with UCPD detached ===== 
+flags=BACKUP => QUERY err=1
+flags=0 => QUERY err=1
+flags=NOBUF => QUERY err=1
+access=GENWR => QUERY err=1
+access=READ+DEL => QUERY err=1
+flags=SEQ_SCAN => QUERY err=1
+ 
+===== re-attach UCPD ===== 
+
+连接成功... 实例名称: UCPD - Top Instance
+
+连接成功... 实例名称: UCPD - Top Instance
+UCPD                  \Device\EdpEDisk\EdpEDisk0                385250.5   UCPD - Top Instance       0     0000000f  
+UCPD                                                            385250.5   UCPD - Top Instance       0     0000000f  
+UCPD                  C:                                        385250.5   UCPD - Top Instance       0     0000000f  
+UCPD                  D:                                        385250.5   UCPD - Top Instance       0     0000000f  
+UCPD                                                            385250.5   UCPD - Top Instance       0     0000000f  
+UCPD                  \Device\HarddiskVolumeShadowCopy11        385250.5   UCPD - Top Instance       0     0000000f  
+UCPD                  \Device\HarddiskVolumeShadowCopy12        385250.5   UCPD - Top Instance       0     0000000f  
+UCPD                  \Device\HarddiskVolumeShadowCopy14        385250.5   UCPD - Top Instance       0     0000000f  
+UCPD                  \Device\HarddiskVolumeShadowCopy15        385250.5   UCPD - Top Instance       0     0000000f  
+UCPD                  \Device\Mup                               385250.5   UCPD - Top Instance       0     0000000f  
+sysdiag                                                         324600     sysdiag                   0     0000000c  
+sysdiag               C:                                        324600     sysdiag                   0     0000000c  
+sysdiag               D:                                        324600     sysdiag                   0     0000000c  
+sysdiag                                                         324600     sysdiag                   0     0000000c  
+sysdiag               \Device\Mup                               324600     sysdiag                   0     0000000c  

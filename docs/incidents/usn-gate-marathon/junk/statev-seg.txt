@@ -1,0 +1,19 @@
+﻿        idx: RwLock::new(MemoryIndex::new()),
+        store: Mutex::new(None),
+        volumes: Mutex::new(Vec::new()),
+        volume: Mutex::new(volume.clone()),
+        db_path: Mutex::new(db_path.clone()),
+        versions: Mutex::new(None),
+        versions_root: Mutex::new(versions_root.clone()),
+        managed_dirs: Mutex::new(managed_dirs),
+        excludes: Mutex::new(excludes),
+        debounce: Mutex::new(std::collections::HashMap::new()),
+        snap_tx: Mutex::new(None),
+    };
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_shell::init())
+        .manage(state)
+        .manage(Listening(Arc::new(std::sync::atomic::AtomicBool::new(false))))
+        .invoke_handler(tauri::generate_handler![
+            search_files,

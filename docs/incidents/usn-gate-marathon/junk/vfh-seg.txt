@@ -1,0 +1,17 @@
+﻿    let guard = state.versions.lock().unwrap();
+    let v = guard.as_ref().ok_or("快照库未就绪")?;
+    v.file_history(&abs_path).map_err(|e| e.to_string())
+}
+
+#[derive(serde::Serialize)]
+struct FileGroupDto {
+    abs_path: String,
+    version_count: i64,
+    latest_at: u64,
+    latest_size: u64,
+    latest_hash: String,
+}
+
+#[tauri::command]
+fn version_list_files(state: State<'_, AppState>, limit: Option<usize>) -> Result<Vec<FileGroupDto>, String> {
+    let guard = state.versions.lock().unwrap();

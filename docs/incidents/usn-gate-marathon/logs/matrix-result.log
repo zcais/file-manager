@@ -1,0 +1,15 @@
+===== round 1: Huorong ACTIVE ===== 
+flags=BACKUP => QUERY err=1
+flags=0 => QUERY err=1
+flags=NOBUF => QUERY err=1
+access=GENWR => QUERY err=1
+access=READ+DEL => QUERY err=1
+flags=SEQ_SCAN => QUERY err=1
+ 
+===== round 2: Huorong EXITED ===== 
+flags=BACKUP => QUERY err=1
+flags=0 => QUERY err=1
+flags=NOBUF => QUERY err=1
+access=GENWR => QUERY err=1
+access=READ+DEL => QUERY err=1
+flags=SEQ_SCAN => QUERY err=1

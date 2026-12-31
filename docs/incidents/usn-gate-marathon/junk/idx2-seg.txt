@@ -1,0 +1,93 @@
+﻿    fn find_by_frn(&self, frn: u64) -> Option<&Entry> {
+        self.frn_idx
+            .binary_search_by_key(&frn, |e| e.0)
+            .ok()
+            .map(|i| &self.entries[self.frn_idx[i].1 as usize])
+    }
+
+    /// FRN → 完整路径（父链回溯 + 迭代）。
+    /// 终止条件：parent==自身（MFT 根）或 parent==0/5（卷根，遍历路线根不入索引）。
+    /// 终止时当前节点必须先入 parts——它是顶层目录名；
+    /// 曾经直接 break 丢掉这一层，导致检索路径 D:\两单\惠民 显示成 D:\惠民（2027-01 修复）
+    fn path_of(&self, frn: u64) -> Option<String> {
+        let mut parts = Vec::new();
+        let mut cur = frn;
+        for _ in 0..64 {
+            let e = self.find_by_frn(cur)?;
+            let at_root = e.parent == cur || e.parent == 0 || e.parent == 5;
+            parts.push(self.name_of(e).to_string());
+            if at_root {
+                break;
+            }
+            cur = e.parent;
+        }
+        parts.reverse();
+        Some(parts.join("\\"))
+    }
+
+    /// 即输即搜：全部小写子串匹配（检索时按需小写），原子配额早停（T2 实测热点 <6ms）
+    fn search(&self, query: &str, limit: usize) -> (Vec<Hit>, usize) {
+        let q = query.to_lowercase();
+        if q.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let quota = Arc::new(AtomicUsize::new(limit));
+        let hits: Mutex<Vec<Hit>> = Mutex::new(Vec::new());
+        let total = AtomicUsize::new(0);
+        let t0 = Instant::now();
+        self.entries.par_iter().for_each(|e| {
+            if quota.load(Ordering::Relaxed) == 0 {
+                return;
+            }
+            let s = self.starts[e.name_off as usize] as usize;
+            let en = self.starts[e.name_off as usize + 1] as usize;
+            let name = std::str::from_utf8(&self.names[s..en]).unwrap_or("");
+            let matched = if name.is_char_boundary(0) {
+                name.to_lowercase().contains(&q)
+            } else {
+                false
+            };
+            if matched {
+                total.fetch_add(1, Ordering::Relaxed);
+                if quota.fetch_sub(1, Ordering::Relaxed) > 0 {
+                    hits.lock().unwrap().push(Hit {
+                        frn: e.frn.to_string(),
+                        parent: e.parent.to_string(),
+                        name: name.to_string(),
+                        is_dir: e.is_dir,
+                        path: None,
+                        size: 0,
+                        mtime: 0,
+                    });
+                }
+            }
+        });
+        let mut v = hits.into_inner().unwrap();
+        v.sort_by(|a, b| (!a.is_dir).cmp(&(!b.is_dir)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        let _ = t0.elapsed();
+        (v, total.load(Ordering::Relaxed))
+    }
+}
+
+struct AppState {
+    idx: RwLock<MemoryIndex>,
+    store: Mutex<Option<Store>>,
+    volume: Mutex<String>,
+    db_path: Mutex<String>,
+    // 版本管理（T6）：快照库独立于索引库——只追加，绝不被 rebuild 冲掉
+    versions: Mutex<Option<versioning::Versions>>,
+    versions_root: Mutex<String>,
+    // 受管目录（自动快照范围），设置页可改；启动时读 FM_MANAGED_DIRS（分号分隔）
+    managed_dirs: Mutex<Vec<String>>,
+    // FR-16 排除规则：目录前缀（D:\VM）或通配符（*.tmp、$RECYCLE.BIN）；建库+监听双重过滤
+    excludes: Mutex<Vec<String>>,
+    // 自动快照防抖：frn → 上次入队时刻；500ms 窗口内的重复 Modified 不重复快照
+    debounce: Mutex<std::collections::HashMap<u64, std::time::Instant>>,
+    // 自动快照任务队列（独立线程消费，不阻塞监听线程）
+    snap_tx: Mutex<Option<std::sync::mpsc::Sender<PathBuf>>>,
+}
+
+static VERSION_DEBOUNCE_MS: u64 = 500;
+
+fn managed_contains(managed: &[String], volume: &str, path: &Path) -> bool {
+    let ps = path.to_string_lossy();

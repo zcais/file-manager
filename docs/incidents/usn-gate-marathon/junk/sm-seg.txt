@@ -1,0 +1,9 @@
+﻿onMounted(async () => {
+  try {
+    const st = await api.versionStats()
+    versionStats.value = st
+    // 受管目录：后端（FM_MANAGED_DIRS）为初值，localStorage 叠加用户改动
+    const saved = localStorage.getItem('fm.managed_dirs')
+    managedDirs.value = saved ? JSON.parse(saved) : st.managed_dirs ?? []
+  } catch { /* 快照库未就绪：保持空态 */ }
+})

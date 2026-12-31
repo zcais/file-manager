@@ -1,0 +1,32 @@
+﻿/// 设置页改受管目录：全量替换（前端 localStorage 持久 + 后端热更新）
+#[tauri::command]
+fn version_set_managed_dirs(state: State<'_, AppState>, dirs: Vec<String>) -> Result<usize, String> {
+    let mut m = state.managed_dirs.lock().unwrap();
+    *m = dirs.iter().filter(|d| !d.trim().is_empty()).cloned().collect();
+    // 落盘（下次启动生效；提权进程读不到 setx 的环境变量，配置必须持久化）
+    let cfg_path = format!(
+        "{}\\filemanager\\managed_dirs.json",
+        std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())
+    );
+    if let Some(dir) = std::path::Path::new(&cfg_path).parent() {
+        std::fs::create_dir_all(dir).ok();
+    }
+    std::fs::write(&cfg_path, serde_json::to_string(&*m).map_err(|e| e.to_string())?).map_err(|e| format!("配置写入失败：{e}"))?;
+    Ok(m.len())
+}
+
+// ---------- 去重（FR）：三阶段扫描 + 硬链接化 ----------
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DupPathDto {
+    path: String,
+    size: u64,
+    mtime: u64,
+}
+
+#[derive(serde::Serialize)]
+struct DupGroupDto {
+    hash: String,
+    size: u64,
+    waste_bytes: u64,
+    paths: Vec<DupPathDto>,

@@ -1,0 +1,5 @@
+﻿[09:56:02] === app start pid=16496 ===
+[09:56:02] managed_dirs: 1 条（D:\文件管理系统\temp_files）
+[09:56:02] excludes: 4 条
+[09:56:03] volumes: 0 个已注册（）
+[09:56:03] versions: store ready at C:\Users\10588\AppData\Local\filemanager\versions

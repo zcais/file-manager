@@ -1,0 +1,12 @@
+﻿
+#[tauri::command]
+fn version_list_snapshots(state: State<'_, AppState>) -> Result<Vec<versioning::SnapshotInfo>, String> {
+    let guard = state.versions.lock().unwrap();
+    let v = guard.as_ref().ok_or("快照库未就绪")?;
+    v.list_snapshots().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn version_file_history(state: State<'_, AppState>, abs_path: String) -> Result<Vec<versioning::VersionInfo>, String> {
+    let guard = state.versions.lock().unwrap();
+    let v = guard.as_ref().ok_or("快照库未就绪")?;

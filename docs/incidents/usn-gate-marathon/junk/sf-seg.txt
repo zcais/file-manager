@@ -1,0 +1,27 @@
+﻿    false
+}
+
+#[derive(Clone, Serialize)]
+struct Hit {
+    // frn/parent 字符串化（>2^53 精度问题，同 ChildRow）
+    frn: String,
+    parent: String,
+    name: String,
+    is_dir: bool,
+    path: Option<String>,
+    size: u64,
+    mtime: u64,
+}
+
+// ---------- commands ----------
+
+#[tauri::command]
+fn search_files(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+) -> Vec<Hit> {
+    let volume = state.volume.lock().unwrap().clone();
+    let (mut hits, _total) = state.idx.read().unwrap().search(&query, limit.unwrap_or(200));
+    {
+        let idx = state.idx.read().unwrap();

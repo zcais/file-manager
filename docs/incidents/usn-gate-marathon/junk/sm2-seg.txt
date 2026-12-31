@@ -1,0 +1,13 @@
+﻿    app: AppHandle,
+    volume: String,
+    saved_cursor: Option<(u64, u64)>,
+) -> std::thread::JoinHandle<()> {
+    // 只剥反斜杠不剥冒号：monitor::open_volume 拼 \\.\{root}，"D" 会变成非法的 \\.\D（err=2）
+    let root = volume.trim_end_matches('\\').to_string();
+    std::thread::spawn(move || {
+        let h = match monitor::open_volume(&root) {
+            Ok(h) => h,
+            Err(e) => {
+                app_log(&format!("monitor: open volume {root} failed err={e}（需要管理员）"));
+                let _ = app.emit("fs://monitor-error", format!("打开卷 {root} 失败 err={e}（需要管理员）"));
+                return;

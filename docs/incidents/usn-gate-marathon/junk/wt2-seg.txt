@@ -1,0 +1,32 @@
+﻿    struct DirJob {
+        dir_path: String,       // 完整路径（用于拼子项 pattern）
+        synth_frn: u64,         // 该目录的合成 FRN
+    }
+    // 手工栈替代递归（深度上限＝磁盘深度，防栈溢出）
+    let mut stack: Vec<DirJob> = vec![DirJob { dir_path: root_path.clone(), synth_frn: 0 }];
+
+    while let Some(job) = stack.pop() {
+        let pattern_wide: Vec<u16> = format!("{}\\*", job.dir_path)
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut wfd = vec![0u8; WFD_LEN];
+        let h = unsafe {
+            FindFirstFileExW(
+                pattern_wide.as_ptr(), 0, wfd.as_mut_ptr() as *mut c_void, 0,
+                std::ptr::null_mut(), FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            continue; // 无权限/不可访问目录跳过
+        }
+        loop {
+            let attrs = u32::from_le_bytes(wfd[0..4].try_into().unwrap());
+            let size_high = u32::from_le_bytes(wfd[28..32].try_into().unwrap()) as u64;
+            let size_low = u32::from_le_bytes(wfd[32..36].try_into().unwrap()) as u64;
+            let size = size_low | (size_high << 32);
+            // wtime@20..28（FILETIME，标准位）
+            let ft = u64::from_le_bytes(wfd[20..28].try_into().unwrap());
+            let mtime = if ft >= 116_444_736_000_000_000 { (ft - 116_444_736_000_000_000) / 10_000_000 } else { 0 };
+            let name_raw: Vec<u16> = {
+                let mut v = Vec::with_capacity(260);

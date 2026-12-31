@@ -1,0 +1,26 @@
+﻿            // 打开/初始化 DB
+            if let Some(dir) = std::path::Path::new(&db_path).parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            // 冷启动拾取：上次 rename 失败遗留的 building 库。
+            // 安全门槛：只接管「建库已完成」的库（done 标记由建库线程在 rename 失败兜底时写入），
+            // 中途被杀的半成品（无标记）不接管——避免 rescue 到不完整数据
+            let building_db = format!("{db_path}.building");
+            let building_done = format!("{building_db}.done");
+            // 体积护栏：building 必须显著大于主库才接管——防御「陈旧 done 标记 + 空壳 building」
+            // 误吞好主库（2026-12-29 17:22 实测：done 残留 + 4KB building 让 rescue 用空库换掉了 182MB 主库）
+            let sz = |p: &String| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            if std::path::Path::new(&building_done).exists()
+                && sz(&building_db) > sz(&db_path) + 1024 * 1024
+            {
+                app_log("cold-start: rescuing completed .building db (renaming over main)");
+                // 让位式：主库存在则让位到 .old；主库不存在（首次运行/被删中间态）直接上位。
+                // rename 对被占用文件合法（句柄跟随），失败即回滚让位
+                let old_path = format!("{db_path}.old");
+                let _ = std::fs::remove_file(&old_path);
+                let main_gone = !std::path::Path::new(&db_path).exists()
+                    || std::fs::rename(&db_path, &old_path).is_ok();
+                if main_gone && std::fs::rename(&building_db, &db_path).is_ok() {
+                    let _ = std::fs::remove_file(&old_path);
+                    let _ = std::fs::remove_file(&building_done);
+                    for suffix in ["-wal", "-shm"] {

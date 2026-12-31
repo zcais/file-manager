@@ -1,0 +1,54 @@
+﻿                    }
+                    new_store_path = db_path.clone();
+                } else {
+                    // 让位失败（旧主库仍被本进程外句柄占用等）：building 完整，写 done 标记由下次启动接管
+                    std::fs::write(&format!("{tmp_db}.done"), b"done").ok();
+                    app_log("rebuild: WARNING rename failed, done-marker written (cold-start rescue will pick it up)");
+                    new_store_path = tmp_db.clone(); // 本次进程内继续用 building 库
+                }
+                // 重开数据库装回 state（无论 rename 成败，路径上都存在）
+                match Store::open(&new_store_path, &volume) {
+                    Ok(st) => {
+                        apph.state::<AppState>().store.lock().unwrap().replace(st);
+                    }
+                    Err(e) => app_log(&format!("rebuild: reopen db failed err={e}")),
+                }
+                app_log(&format!("rebuild: db replaced={replaced}, total {:.1}s", t0.elapsed().as_secs_f64()));
+                let secs = t0.elapsed().as_secs_f64();
+                emit_ok(
+                    "fs://rebuild-done",
+                    serde_json::json!({ "count": n, "seconds": secs, "route": "walk" }),
+                );
+                app_log("rebuild: done event emitted");
+            }
+            Err(e) => {
+                emit_ok("fs://rebuild-error", serde_json::json!(format!("建库失败：{e}")));
+            }
+        }
+        REBUILDING.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+    Ok("建库已启动".into())
+}
+
+static REBUILDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// ---------- 监听线程：fsutil-fallback 拿游标 → READ 循环 → 变更推事件 + 更新索引 ----------
+
+fn spawn_monitor(
+    app: AppHandle,
+    vol_id: u8,
+    volume_vid: i64,
+    volume: String,
+    saved_cursor: Option<(u64, u64)>,
+) -> std::thread::JoinHandle<()> {
+    // 只剥反斜杠不剥冒号：monitor::open_volume 拼 \\.\{root}，"D" 会变成非法的 \\.\D（err=2）
+    let root = volume.trim_end_matches('\\').to_string();
+    std::thread::spawn(move || {
+        let h = match monitor::open_volume(&root) {
+            Ok(h) => h,
+            Err(e) => {
+                app_log(&format!("monitor: open volume {root} failed err={e}（需要管理员）"));
+                let _ = app.emit("fs://monitor-error", format!("打开卷 {root} 失败 err={e}（需要管理员）"));
+                return;
+            }
+        };

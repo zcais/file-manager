@@ -1,0 +1,30 @@
+﻿            match monitor::read_changes(h, &js, 500) {
+                Ok((changes, next_usn)) => {
+                    js.next_usn = next_usn;
+                    if !changes.is_empty() {
+                        // 建库期间跳过内存索引更新（避免与建库线程的完成交换锁竞争；
+                        // 建库完成时索引已含当时快照，期间的变更由下一轮全量或增量补偿）
+                        if !REBUILDING.load(Ordering::SeqCst) {
+                            {
+                                let app_state = app.state::<AppState>();
+                                let mut idx = app_state.idx.write().unwrap();
+                                let mi = &mut *idx;
+                                let mut rebuilt = std::mem::take(mi);
+                                for c in &changes {
+                                    match c {
+                                        Change::Created { frn, parent, name, is_dir }
+                                        | Change::Renamed { frn, parent, new: name, is_dir, .. } => {
+                                            let wide: Vec<u16> = name.encode_utf16().collect();
+                                            rebuilt.add(*frn, *parent, &wide, *is_dir);
+                                        }
+                                        Change::Deleted { frn, .. } => {
+                                            if let Some(pos) = rebuilt.frn_idx.iter().position(|(f, _)| f == frn) {
+                                                let (_, idx0) = rebuilt.frn_idx[pos];
+                                                rebuilt.entries[idx0 as usize].frn = u64::MAX; // 墓碑
+                                                rebuilt.frn_idx.remove(pos);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                rebuilt.finalize();

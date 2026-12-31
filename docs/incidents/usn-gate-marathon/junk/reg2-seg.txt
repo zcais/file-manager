@@ -1,0 +1,11 @@
+﻿                    }
+                    let mut registry = Vec::new();
+                    {
+                        let app_state = app.state::<AppState>();
+                        let guard = app_state.store.lock().unwrap();
+                        if let Some(st) = guard.as_ref() {
+                            for (i, root) in vols.iter().enumerate() {
+                                match st.ensure_volume(root) {
+                                    Ok(vid) => registry.push((i as u8, root.clone(), vid)),
+                                    Err(e) => app_log(&format!("volume: ensure {root} failed: {e}")),
+                                }

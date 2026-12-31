@@ -1,0 +1,127 @@
+﻿#[derive(Clone, Serialize)]
+struct Entry {
+    frn: u64,
+    parent: u64,
+    #[serde(skip_serializing)]
+    name_off: u32,
+    name_len: u16,
+    is_dir: bool,
+}
+
+struct MemoryIndex {
+    names: Vec<u8>,
+    starts: Vec<u32>, // starts[i] = 第 i 个名字起始偏移（+末尾哨兵）
+    entries: Vec<Entry>,
+    frn_idx: Vec<(u64, u32)>, // 排序数组 + 二分
+}
+
+impl Default for MemoryIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MemoryIndex {
+    fn new() -> Self {
+        Self {
+            names: Vec::with_capacity(1 << 26),
+            starts: vec![0],
+            entries: Vec::new(),
+            frn_idx: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, frn: u64, parent: u64, name: &[u16], is_dir: bool) {
+        let off = self.names.len() as u32;
+        for &c in name {
+            let mut buf = [0u8; 4];
+            let s = char::from_u32(c as u32).unwrap_or('\u{FFFD}');
+            self.names.extend_from_slice(s.encode_utf8(&mut buf).as_bytes());
+        }
+        // starts[i] = 第 i 个名字的起始偏移（ends 与下一项起始重合，末尾哨兵由 finalize 补）
+        let start_idx = self.entries.len();
+        if self.starts.len() == start_idx + 1 {
+            self.starts[start_idx] = off; // 覆盖上一轮的哨兵
+        }
+        self.starts.push(self.names.len() as u32);
+        let idx = self.entries.len() as u32;
+        self.entries.push(Entry {
+            frn,
+            parent,
+            name_off: start_idx as u32, // name_off = starts 数组下标（不是字节偏移！）
+            name_len: (self.names.len() as u32 - off) as u16,
+            is_dir,
+        });
+        self.frn_idx.push((frn, idx));
+    }
+
+    fn finalize(&mut self) {
+        // 不变式由 add() 维护：starts.len() == entries.len() + 1（末项即名字区总长哨兵）
+        debug_assert_eq!(self.starts.len(), self.entries.len() + 1);
+        self.frn_idx.sort_unstable_by_key(|e| e.0);
+    }
+
+    /// FR-09 删除同步：墓碑标记（frn=u64::MAX 使二分失效即不可检索）。
+    /// arena 空间不回收（重构时统一压实）；子树由调用方递归处理
+    fn remove(&mut self, frn: u64) {
+        if let Ok(i) = self.frn_idx.binary_search_by_key(&frn, |e| e.0) {
+            let e_idx = self.frn_idx[i].1 as usize;
+            self.entries[e_idx].frn = u64::MAX;
+            self.frn_idx.remove(i);
+        }
+    }
+
+    /// FR-09 重命名同步：重写 arena 内名字（原地，新名 ≤ 旧名 UTF-8 长度时零迁移；
+    /// 更长则整表重建代价大——改名低频，接受近似：写不满时退化为 remove+add 由调用方处理）
+    fn rename(&mut self, frn: u64, new_name: &[u16]) {
+        let Some(i) = self.frn_idx.binary_search_by_key(&frn, |e| e.0).ok() else {
+            return;
+        };
+        let e_idx = self.frn_idx[i].1 as usize;
+        let (s, e_) = {
+            let off = self.entries[e_idx].name_off as usize;
+            (self.starts[off] as usize, self.starts[off + 1] as usize)
+        };
+        let mut buf = [0u8; 4];
+        let new_bytes_len: usize = new_name
+            .iter()
+            .map(|&c| char::from_u32(c as u32).unwrap_or('\u{FFFD}').encode_utf8(&mut buf).len())
+            .sum();
+        let old_len = e_ - s;
+        if new_bytes_len <= old_len {
+            // 原地覆写（新名短于旧名：尾部余量填 0 长度不变，starts 不动）
+            let mut pos = s;
+            for &c in new_name {
+                let ch = char::from_u32(c as u32).unwrap_or('\u{FFFD}');
+                let enc = ch.encode_utf8(&mut buf).as_bytes();
+                self.names[pos..pos + enc.len()].copy_from_slice(enc);
+                pos += enc.len();
+            }
+            for b in &mut self.names[pos..e_] {
+                *b = 0;
+            }
+        } else {
+            // 新名更长：追加到 arena 尾部，改指向（旧空间留待压实）
+            let off = self.names.len() as u32;
+            for &c in new_name {
+                let ch = char::from_u32(c as u32).unwrap_or('\u{FFFD}');
+                let enc = ch.encode_utf8(&mut buf).as_bytes();
+                self.names.extend_from_slice(enc);
+            }
+            // starts 追加新长度并让 name_off 指向新段
+            let start_idx = self.entries.len();
+            if self.starts.len() == start_idx + 1 {
+                self.starts[start_idx] = off;
+            }
+            self.starts.push(self.names.len() as u32);
+            self.entries[e_idx].name_off = start_idx as u32;
+            self.entries[e_idx].name_len = (self.names.len() as u32 - off) as u16;
+        }
+    }
+
+    fn name_of(&self, e: &Entry) -> &str {
+        let s = self.starts[e.name_off as usize] as usize;
+        let e_ = self.starts[e.name_off as usize + 1] as usize;
+        std::str::from_utf8(&self.names[s..e_]).unwrap_or("")
+    }
+

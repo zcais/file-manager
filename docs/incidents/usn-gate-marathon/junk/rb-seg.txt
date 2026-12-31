@@ -1,0 +1,62 @@
+﻿fn rebuild_index(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+    let volume = state.volume.lock().unwrap().clone();
+    let db_path = state.db_path.lock().unwrap().clone();
+    // FR-16 排除规则快照在 spawn 前取（State<'_> 不能跨线程借用）
+    let excludes_snapshot = state.excludes.lock().unwrap().clone();
+    // 防重入：已在建库时直接拒绝（前端按钮置灰由 busy 事件控制）
+    if REBUILDING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Err("建库已在进行中".into());
+    }
+    let apph = app.clone();
+    std::thread::spawn(move || {
+        let emit_ok = |ev: &str, v: serde_json::Value| {
+            // 事件推送失败静默（应用关闭时 emit 会报错，不能让它 panic 在后台线程）
+            let _ = apph.emit(ev, v);
+        };
+        emit_ok("fs://rebuild-busy", serde_json::json!(true));
+        app_log("rebuild: started");
+        let t0 = Instant::now();
+        let tmp_db = format!("{db_path}.building");
+        let _ = std::fs::remove_file(&tmp_db);
+        let store = match Store::open(&tmp_db, &volume) {
+            Ok(s) => s,
+            Err(e) => {
+                REBUILDING.store(false, std::sync::atomic::Ordering::SeqCst);
+                app_log(&format!("rebuild: tmp db open failed err={e}"));
+                emit_ok("fs://rebuild-error", serde_json::json!(format!("临时 DB 打开失败：{e}")));
+                return;
+            }
+        };
+        app_log("rebuild: tmp db opened");
+        // 线程内私有索引（不在建库过程中触碰主状态锁——16:10 BEX64 崩溃根因：
+        // 建库线程与监听线程/前端 invoke 竞争 RwLock/Mutex，panicked 后 fail-fast）
+        let mut new_idx = MemoryIndex::new();
+        let mut rows_buf: Vec<store::Row> = Vec::with_capacity(50_000);
+        let volume_root = volume.clone();
+        let r = monitor::build_inventory(
+            &volume_root,
+            &excludes_snapshot,
+            |row| {
+                let wide: Vec<u16> = row.name.encode_utf16().collect();
+                new_idx.add(row.frn, row.parent_frn, &wide, row.is_dir);
+                rows_buf.push(store::Row {
+                    frn: row.frn,
+                    parent_frn: row.parent_frn,
+                    name: row.name,
+                    is_dir: row.is_dir,
+                    size: row.size,
+                    mtime: row.mtime,
+                });
+                if rows_buf.len() >= 50_000 {
+                    let _ = store.bulk_insert(&rows_buf, 10_000);
+                    rows_buf.clear();
+                }
+            },
+            &mut |n, msg| {
+                emit_ok("fs://rebuild-progress", serde_json::json!({ "count": n, "message": msg }));
+            },
+        );
+        match r {
+            Ok((_rt, n)) => {
+                app_log(&format!("rebuild: inventory done n={n} route={_rt}"));
+                if !rows_buf.is_empty() {

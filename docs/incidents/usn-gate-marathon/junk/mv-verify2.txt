@@ -1,0 +1,10 @@
+﻿[08:58:48] monitor: started journal=0x1db99fdeb6cf4c5 next_usn=1565906816
+[09:05:25] === app start pid=16644 ===
+[09:18:52] === app start pid=34640 ===
+[09:32:01] === app start pid=23980 ===
+[09:32:13] === app start pid=8136 ===
+[09:32:35] === app start pid=1236 ===
+[09:56:02] === app start pid=16496 ===
+[09:56:03] volumes: 0 个已注册（）
+[10:10:43] === app start pid=34132 ===
+[10:10:44] volumes: 2 个已注册（0=D:, 1=C:）

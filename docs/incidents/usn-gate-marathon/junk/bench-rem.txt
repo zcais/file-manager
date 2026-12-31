@@ -1,0 +1,33 @@
+﻿
+    // 增量 upsert / delete
+    let t2 = Instant::now();
+    for i in 0..1000u64 {
+        s.upsert(&Row {
+            frn: 900_000_000 + i,
+            parent_frn: 256,
+            name: format!("增量测试_{i}.tmp"),
+            is_dir: false,
+            size: i * 13,
+            mtime: 1_800_000_000,
+        })
+        .expect("upsert");
+    }
+    let ups_secs = t2.elapsed().as_secs_f64();
+    let t3 = Instant::now();
+    let mut deleted = 0usize;
+    for i in 0..1000u64 {
+        deleted += s.delete(900_000_000 + i).expect("delete");
+    }
+    println!(
+        "增量：1000 次 upsert {:.2}s（单行 {}）· 1000 次 delete {} 行 {:.2}s",
+        ups_secs,
+        if ups_secs > 0.0 { format!("{:.0} 行/s", 1000.0 / ups_secs) } else { "n/a".to_string() },
+        deleted,
+        t3.elapsed().as_secs_f64()
+    );
+
+    let cnt2 = s.count().expect("count2");
+    println!(
+        "收尾：COUNT={cnt2}（应为 {}）· 总耗时 {:.1}s · db 文件见 core\\store-bench.db",
+        fmt(cnt2 as usize),
+        t_all.elapsed().as_secs_f64()

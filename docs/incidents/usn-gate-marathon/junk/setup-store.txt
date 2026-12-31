@@ -1,0 +1,53 @@
+﻿        app_log("rebuild: old+tmp conns dropped, renaming db files");
+        // 让位式换库：任何环节失败都不丢数据（rename 对被占用文件合法，句柄跟随；
+        // 此前「先删后改名」在 rename 失败时把主库删成了中间态）
+        let mut replaced = false;
+        let old_path = format!("{db_path}.old");
+        let _ = std::fs::remove_file(&old_path);
+        if std::fs::rename(&db_path, &old_path).is_ok() {
+            if std::fs::rename(&tmp_db, &db_path).is_ok() {
+                replaced = true;
+                let _ = std::fs::remove_file(&old_path);
+                for suffix in ["-wal", "-shm"] {
+                    let _ = std::fs::remove_file(format!("{old_path}{suffix}"));
+                    let _ = std::fs::remove_file(format!("{tmp_db}{suffix}"));
+                }
+            } else {
+                // 主库已让位但新库没就位：把主库换回来，主库数据不丢
+                let _ = std::fs::rename(&old_path, &db_path);
+            }
+        }
+        if replaced {
+            // 清理陈旧 done 标记（本次已成功上位；残留会让下次冷启动误 rescue 空壳库）
+            let _ = std::fs::remove_file(&format!("{tmp_db}.done"));
+            for suffix in ["-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{old_path}{suffix}"));
+                let _ = std::fs::remove_file(format!("{tmp_db}{suffix}"));
+            }
+            new_store_path = db_path.clone();
+        } else {
+            // 让位失败（旧主库仍被本进程外句柄占用等）：building 完整，写 done 标记由下次启动接管
+            std::fs::write(&format!("{tmp_db}.done"), b"done").ok();
+            app_log("rebuild: WARNING rename failed, done-marker written (cold-start rescue will pick it up)");
+            new_store_path = tmp_db.clone(); // 本次进程内继续用 building 库
+        }
+        // 重开数据库装回 state + 重新映射卷注册表（新库 vid 可能变化，监听线程动态解析）
+        match Store::open(&new_store_path) {
+            Ok(st) => {
+                let mut fresh = Vec::new();
+                for (vol_id, root, _) in &volumes {
+                    if let Ok(vid) = st.ensure_volume(root) {
+                        fresh.push((*vol_id, root.clone(), vid));
+                    }
+                }
+                *apph.state::<AppState>().volumes.lock().unwrap() = fresh;
+                apph.state::<AppState>().store.lock().unwrap().replace(st);
+            }
+            Err(e) => app_log(&format!("rebuild: reopen db failed err={e}")),
+        }
+        app_log(&format!("rebuild: db replaced={replaced}, total {:.1}s", t0.elapsed().as_secs_f64()));
+        let secs = t0.elapsed().as_secs_f64();
+        emit_ok(
+            "fs://rebuild-done",
+            serde_json::json!({ "count": grand, "seconds": secs, "route": route_used }),
+        );

@@ -1,0 +1,138 @@
+=== USN interceptor final test: stop all 3rd-party drivers === 
+time: 2026/12/29 ÖÜ¶þ 12:43:08.90 
+--- [0] sysdiag should be GONE after uninstall --- 
+--- [1] stop Xiaomi user services --- 
+[SC] OpenService Ê§°Ü 5:
+
+¾Ü¾ø·ÃÎÊ¡£
+
+[SC] OpenService Ê§°Ü 5:
+
+¾Ü¾ø·ÃÎÊ¡£
+
+
+SERVICE_NAME: MiPlayCastService 
+        TYPE               : 10  WIN32_OWN_PROCESS  
+        STATE              : 1  STOPPED 
+        WIN32_EXIT_CODE    : 0  (0x0)
+        SERVICE_EXIT_CODE  : 0  (0x0)
+        CHECKPOINT         : 0x0
+        WAIT_HINT          : 0x0
+
+SERVICE_NAME: micont_service 
+        TYPE               : 10  WIN32_OWN_PROCESS  
+        STATE              : 3  STOP_PENDING 
+                                (STOPPABLE, NOT_PAUSABLE, IGNORES_SHUTDOWN)
+        WIN32_EXIT_CODE    : 0  (0x0)
+        SERVICE_EXIT_CODE  : 0  (0x0)
+        CHECKPOINT         : 0x3
+        WAIT_HINT          : 0x0
+--- [2] stop 3rd-party kernel drivers --- 
+
+SERVICE_NAME: MiServiceDaemon 
+        TYPE               : 1  KERNEL_DRIVER  
+        STATE              : 1  STOPPED 
+        WIN32_EXIT_CODE    : 0  (0x0)
+        SERVICE_EXIT_CODE  : 0  (0x0)
+        CHECKPOINT         : 0x0
+        WAIT_HINT          : 0x0
+[SC] ControlService Ê§°Ü 1052:
+
+ÇëÇóµÄ¿Ø¼þ¶Ô´Ë·þÎñÎÞÐ§¡£
+
+
+SERVICE_NAME: netfilter2 
+        TYPE               : 1  KERNEL_DRIVER  
+        STATE              : 1  STOPPED 
+        WIN32_EXIT_CODE    : 0  (0x0)
+        SERVICE_EXIT_CODE  : 0  (0x0)
+        CHECKPOINT         : 0x0
+        WAIT_HINT          : 0x0
+
+SERVICE_NAME: XLWFP 
+        TYPE               : 1  KERNEL_DRIVER  
+        STATE              : 1  STOPPED 
+        WIN32_EXIT_CODE    : 0  (0x0)
+        SERVICE_EXIT_CODE  : 0  (0x0)
+        CHECKPOINT         : 0x0
+        WAIT_HINT          : 0x0
+--- [3] driver states after stop --- 
+[MiServiceDaemon] 
+        STATE              : 1  STOPPED 
+[XiaomiBusEnumerator] 
+        STATE              : 4  RUNNING 
+[netfilter2] 
+        STATE              : 1  STOPPED 
+[XLWFP] 
+        STATE              : 1  STOPPED 
+--- [4] probe after stop --- 
+acc=0 flags=0 => QUERY err=1 | ENUM err=1
+acc=0 flags=BACKUP => QUERY err=1 | ENUM err=1
+acc=0 flags=SEQ => QUERY err=1 | ENUM err=1
+--- [5] FULL BENCH on D: volume --- 
+== T2 spikeï¼šMFT å…¨é‡æžšä¸¾ï¼ˆD:ï¼‰==
+build: fsctl_enum=0x0900B0 rec_hdr=60B
+USN journal ä¸å­˜åœ¨ï¼ˆerr=1ï¼‰â€”â€”æ­£åœ¨åˆ›å»ºï¼ˆ128MB / 16MBï¼‰...
+åˆ›å»ºå¤±è´¥ï¼ˆé”™è¯¯ç  87ï¼‰â€”â€”è¯·ä»¥ç®¡ç†å‘˜è¿è¡Œæœ¬ç¨‹åºï¼Œæˆ–æ‰‹åŠ¨æ‰§è¡Œï¼š
+  fsutil usn createjournal m=134217728 a=16777216 D:
+--- [6] restore drivers and services --- 
+
+SERVICE_NAME: MiServiceDaemon 
+        TYPE               : 1  KERNEL_DRIVER  
+        STATE              : 4  RUNNING 
+                                (STOPPABLE, NOT_PAUSABLE, IGNORES_SHUTDOWN)
+        WIN32_EXIT_CODE    : 0  (0x0)
+        SERVICE_EXIT_CODE  : 0  (0x0)
+        CHECKPOINT         : 0x0
+        WAIT_HINT          : 0x0
+        PID                : 0
+        FLAGS              : 
+[SC] StartService Ê§°Ü 1056:
+
+·þÎñµÄÊµÀýÒÑÔÚÔËÐÐÖÐ¡£
+
+
+SERVICE_NAME: netfilter2 
+        TYPE               : 1  KERNEL_DRIVER  
+        STATE              : 4  RUNNING 
+                                (STOPPABLE, NOT_PAUSABLE, IGNORES_SHUTDOWN)
+        WIN32_EXIT_CODE    : 0  (0x0)
+        SERVICE_EXIT_CODE  : 0  (0x0)
+        CHECKPOINT         : 0x0
+        WAIT_HINT          : 0x0
+        PID                : 0
+        FLAGS              : 
+[SC] StartService Ê§°Ü 2:
+
+ÏµÍ³ÕÒ²»µ½Ö¸¶¨µÄÎÄ¼þ¡£
+
+[SC] StartService Ê§°Ü 1056:
+
+·þÎñµÄÊµÀýÒÑÔÚÔËÐÐÖÐ¡£
+
+[SC] StartService Ê§°Ü 1056:
+
+·þÎñµÄÊµÀýÒÑÔÚÔËÐÐÖÐ¡£
+
+
+SERVICE_NAME: MiPlayCastService 
+        TYPE               : 10  WIN32_OWN_PROCESS  
+        STATE              : 2  START_PENDING 
+                                (NOT_STOPPABLE, NOT_PAUSABLE, IGNORES_SHUTDOWN)
+        WIN32_EXIT_CODE    : 0  (0x0)
+        SERVICE_EXIT_CODE  : 0  (0x0)
+        CHECKPOINT         : 0x0
+        WAIT_HINT          : 0x7d0
+        PID                : 11348
+        FLAGS              : 
+
+SERVICE_NAME: micont_service 
+        TYPE               : 10  WIN32_OWN_PROCESS  
+        STATE              : 2  START_PENDING 
+                                (NOT_STOPPABLE, NOT_PAUSABLE, IGNORES_SHUTDOWN)
+        WIN32_EXIT_CODE    : 0  (0x0)
+        SERVICE_EXIT_CODE  : 0  (0x0)
+        CHECKPOINT         : 0x0
+        WAIT_HINT          : 0x7d0
+        PID                : 26492
+        FLAGS              : 

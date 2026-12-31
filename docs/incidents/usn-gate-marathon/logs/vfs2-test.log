@@ -1,0 +1,31 @@
+===== VFS2 state before ===== 
+
+SERVICE_NAME: VirtualFileSystem2 
+        TYPE               : 2  FILE_SYSTEM_DRIVER  
+        STATE              : 3  STOP_PENDING 
+                                (STOPPABLE, NOT_PAUSABLE, IGNORES_SHUTDOWN)
+        WIN32_EXIT_CODE    : 0  (0x0)
+        SERVICE_EXIT_CODE  : 0  (0x0)
+        CHECKPOINT         : 0x0
+        WAIT_HINT          : 0x0
+ 
+===== stop VirtualFileSystem2 ===== 
+[SC] ControlService 失败 1061:
+
+服务无法在此时接受控制信息。
+
+        STATE              : 3  STOP_PENDING 
+ 
+===== probe matrix with VFS2 stopped ===== 
+flags=BACKUP => QUERY err=1
+flags=0 => QUERY err=1
+flags=NOBUF => QUERY err=1
+access=GENWR => QUERY err=1
+access=READ+DEL => QUERY err=1
+flags=SEQ_SCAN => QUERY err=1
+ 
+===== restart VirtualFileSystem2 ===== 
+[SC] StartService 失败 1056:
+
+服务的实例已在运行中。
+

@@ -1,0 +1,41 @@
+﻿fn version_gc(state: State<'_, AppState>, dry_run: bool) -> Result<versioning::GcPreview, String> {
+    let guard = state.versions.lock().unwrap();
+    let v = guard.as_ref().ok_or("快照库未就绪")?;
+    v.gc(dry_run).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn version_diff(state: State<'_, AppState>, v1: i64, v2: i64) -> Result<Vec<String>, String> {
+    let guard = state.versions.lock().unwrap();
+    let v = guard.as_ref().ok_or("快照库未就绪")?;
+    v.diff_versions(v1, v2).map_err(|e| e)
+}
+
+#[derive(serde::Serialize)]
+struct VersionStats {
+    snapshots: i64,
+    blobs: i64,
+    bytes: i64,
+    root: String,
+    managed_dirs: Vec<String>,
+}
+
+#[tauri::command]
+fn version_stats(state: State<'_, AppState>) -> Result<VersionStats, String> {
+    let guard = state.versions.lock().unwrap();
+    let v = guard.as_ref().ok_or("快照库未就绪")?;
+    let (snapshots, blobs, bytes) = v.stats().map_err(|e| e.to_string())?;
+    Ok(VersionStats {
+        snapshots,
+        blobs,
+        bytes,
+        root: state.versions_root.lock().unwrap().clone(),
+        managed_dirs: state.managed_dirs.lock().unwrap().clone(),
+    })
+}
+
+// ---------- FR-16 排除规则 ----------
+
+/// 通配符匹配（仅支持前缀 * 与后缀 *：*.tmp、$RECYCLE.BIN* 等，够用且 O(n)）
+fn rule_match_ex(pattern: &str, text: &str) -> bool {
+    let p = pattern.trim();

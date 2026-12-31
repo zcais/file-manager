@@ -1,0 +1,42 @@
+﻿type TreeNode = { label: string; frn: string; path: string; leaf?: boolean; children?: TreeNode[] }
+const tree = ref<TreeNode[]>([
+  { label: 'C:（系统）', frn: '-1', path: 'C:\\', leaf: false },
+  { label: 'D:（工作盘）', frn: '0', path: 'D:\\', leaf: false },
+  { label: 'E:（资料盘）', frn: '-1', path: 'E:\\', leaf: false },
+])
+
+function loadTreeNode(node: TreeNode, resolve: (children: TreeNode[]) => void) {
+  // 仅当前索引卷（D:）有数据；其余盘符提示未索引
+  if (node.frn === '-1') {
+    ElMessage.info(`${node.label} 未建索引（当前仅 D: 卷已索引）`)
+    resolve([])
+    return
+  }
+  api
+    .listChildren(node.frn)
+    .then((list) =>
+      resolve(
+        list
+          .filter((r) => r.is_dir)
+          .map((r) => ({
+            label: r.name,
+            frn: r.frn,
+            path: node.path + r.name + '\\',
+            leaf: false,
+          })),
+      ),
+    )
+    .catch(() => resolve([]))
+}
+
+function onTreeNode(node: TreeNode) {
+  if (node.frn === '-1') return
+  currentFrn.value = node.frn
+  if (node.frn === '0') {
+    segments.value = []
+  } else {
+    // 用完整路径回溯整链（与 openPath 一致）：否则面包屑只剩叶级，D:\docs 会显示成 D:\
+    api
+      .resolvePathChain(node.path.replace(/\\+$/, ''))
+      .then((chain) => {
+        segments.value = chain

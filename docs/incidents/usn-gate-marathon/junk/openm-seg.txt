@@ -1,0 +1,3 @@
+﻿                Ok(st) => {
+                    // 卷注册：FM_VOLUME（默认 D:）必在；C:、E: 存在则注册（vol_id 按 0,1,2 分配）
+                    let mut vols: Vec<String> = vec![volume.clone()];

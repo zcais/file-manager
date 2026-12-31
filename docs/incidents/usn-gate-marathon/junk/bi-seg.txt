@@ -1,0 +1,38 @@
+﻿        let volume_root = volume.clone();
+        let r = monitor::build_inventory(
+            &volume_root,
+            |row| {
+                let wide: Vec<u16> = row.name.encode_utf16().collect();
+                new_idx.add(row.frn, row.parent_frn, &wide, row.is_dir);
+                rows_buf.push(store::Row {
+                    frn: row.frn,
+                    parent_frn: row.parent_frn,
+                    name: row.name,
+                    is_dir: row.is_dir,
+                    size: row.size,
+                    mtime: row.mtime,
+                });
+                if rows_buf.len() >= 50_000 {
+                    let _ = store.bulk_insert(&rows_buf, 10_000);
+                    rows_buf.clear();
+                }
+            },
+            &mut |n, msg| {
+                emit_ok("fs://rebuild-progress", serde_json::json!({ "count": n, "message": msg }));
+            },
+        );
+        match r {
+            Ok((_rt, n)) => {
+                app_log(&format!("rebuild: inventory done n={n} route={_rt}"));
+                if !rows_buf.is_empty() {
+                    let _ = store.bulk_insert(&rows_buf, 10_000);
+                }
+                app_log("rebuild: final bulk_insert done, finalizing index");
+                new_idx.finalize();
+                app_log("rebuild: finalize done, swapping state");
+                // 正确顺序：tmp 连接自己持有 building 文件——必须先关闭它才能 rename。
+                // ① state 槽放一个「无库」占位（检索短暂走内存索引），②drop 新旧两个连接，
+                // ③rename 原子换名，④重开改名后的主库装回 state
+                let mut new_store_path;
+                {
+                    let app_state = apph.state::<AppState>();

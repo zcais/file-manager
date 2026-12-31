@@ -1,0 +1,30 @@
+﻿            let skip_special = name == "." || name == "..";
+            if !skip_special {
+                let frn = counter.fetch_add(1, AO::Relaxed) | SYNTH_MASK;
+                on_row(WalkRow {
+                    frn,
+                    parent_frn: job.synth_frn,
+                    name: name.clone(),
+                    is_dir,
+                    size: if is_dir { 0 } else { size },
+                    mtime,
+                });
+                let n = total.fetch_add(1, AO::Relaxed) + 1;
+                if n % 50_000 == 0 {
+                    on_progress(n, format!("遍历 {n} 项 · 当前 {}", job.dir_path));
+                }
+                if is_dir {
+                    stack.push(DirJob {
+                        dir_path: format!("{}\\{}", job.dir_path, name),
+                        synth_frn: frn,
+                    });
+                }
+            }
+            if unsafe { FindNextFileW(h, wfd.as_mut_ptr() as *mut c_void) } == 0 {
+                break;
+            }
+        }
+        unsafe { FindClose(h) };
+    }
+    Ok(total.into_inner())
+}

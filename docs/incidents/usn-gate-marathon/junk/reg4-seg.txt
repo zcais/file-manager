@@ -1,0 +1,12 @@
+﻿                            let probe = format!("{cand}\\");
+                            if std::path::Path::new(&probe).exists() {
+                                vols.push(cand.to_string());
+                            }
+                        }
+                    }
+                    let mut registry = Vec::new();
+                    {
+                        let app_state = app.state::<AppState>();
+                        let guard = app_state.store.lock().unwrap();
+                        if let Some(st) = guard.as_ref() {
+                            for (i, root) in vols.iter().enumerate() {

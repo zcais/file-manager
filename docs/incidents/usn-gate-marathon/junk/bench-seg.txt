@@ -1,0 +1,7 @@
+﻿    let _ = std::fs::remove_file(format!("{db}-shm"));
+
+    let t_all = Instant::now();
+    let s = store::Store::open(db, "D:\\").expect("open");
+    println!("== T3 store 压测（10,000,000 行）==");
+
+    // 批量写入（合成数据，同 spike bench 的名字生成器）
