@@ -7,7 +7,7 @@
 
 use monitor::Change;
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -16,6 +16,7 @@ use store::Store;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 mod search_syntax;
+mod tags;
 
 // ---------- 内存索引（T2 已验证结构：arena 名字区 + 24B 记录 + frn 排序数组） ----------
 
@@ -288,6 +289,7 @@ struct AppState {
     store: Mutex<Option<Store>>,
     // 多卷注册表：(vol_id, root 如 "D:", sqlite_volume_id)——vol_id 是 0..255 索引键
     volumes: Mutex<Vec<(u8, String, i64)>>,
+    tagdb: tags::TagDb,
     // 兼容期保留：首个卷（=默认建库卷）
     volume: Mutex<String>,
     db_path: Mutex<String>,
@@ -475,6 +477,11 @@ struct ChildRow {
 }
 
 /// 解析 "vol:frn" 复合标识 → (vol_id, sqlite_vid, frn)
+#[allow(non_snake_case)]
+fn data_dir_local() -> std::path::PathBuf {
+    dirs::data_local_dir().map(|d| d.join("filemanager")).unwrap_or_default()
+}
+
 fn parse_vol_frn(state: &State<'_, AppState>, s: &str) -> Result<(u8, i64, u64), String> {
     let (vs, fs) = s
         .split_once(':')
@@ -589,6 +596,8 @@ struct IndexStatus {
     volume: String,
     listening: bool,
     volumes: Vec<VolStatus>,
+    process_ws_mb: f64,
+    last_rebuild: Option<LastRebuildInfo>,
 }
 
 #[derive(Serialize)]
@@ -596,6 +605,85 @@ struct VolStatus {
     vol: u8,
     root: String,
     rows: i64,
+}
+
+/// 上次全量建库的元信息（顶栏/状态栏显示；落盘 {db}.lastbuild.json，重启后仍在）
+#[derive(Serialize, Deserialize, Clone)]
+struct LastRebuildInfo {
+    count: usize,
+    seconds: f64,
+    route: String,
+    finished_at: u64,
+}
+
+fn read_last_rebuild(db_path: &str) -> Option<LastRebuildInfo> {
+    let s = std::fs::read_to_string(format!("{db_path}.lastbuild.json")).ok()?;
+    serde_json::from_str(s.trim_start_matches('\u{FEFF}').trim()).ok()
+}
+
+/// 进程工作集（MB）——顶栏「内存 xxxMB」的真实来源（此前是原型写死的 612MB）
+fn process_ws_mb() -> f64 {
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set: usize,
+        working_set: usize,
+        quota_peak_paged: usize,
+        quota_paged: usize,
+        quota_peak_non_paged: usize,
+        quota_non_paged: usize,
+        pagefile: usize,
+        peak_pagefile: usize,
+    }
+    #[link(name = "psapi")]
+    extern "system" {
+        fn GetProcessMemoryInfo(
+            process: *mut core::ffi::c_void,
+            counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+    }
+    unsafe {
+        let mut pmc = ProcessMemoryCounters {
+            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+            page_fault_count: 0,
+            peak_working_set: 0,
+            working_set: 0,
+            quota_peak_paged: 0,
+            quota_paged: 0,
+            quota_peak_non_paged: 0,
+            quota_non_paged: 0,
+            pagefile: 0,
+            peak_pagefile: 0,
+        };
+        if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
+            return pmc.working_set as f64 / (1024.0 * 1024.0);
+        }
+    }
+    0.0
+}
+
+/// 轻量状态：免全表 COUNT（749 万行的 WHERE COUNT 太重，不能进 2s 轮询）
+#[derive(Serialize)]
+struct IndexStatusLite {
+    indexed: usize,
+    listening: bool,
+    process_ws_mb: f64,
+    rebuilding: bool,
+    last_rebuild: Option<LastRebuildInfo>,
+}
+
+#[tauri::command]
+fn index_status_lite(state: State<'_, AppState>, listening: State<'_, Listening>) -> IndexStatusLite {
+    IndexStatusLite {
+        indexed: state.idx.read().unwrap().entries.len(),
+        listening: listening.0.load(Ordering::Relaxed),
+        process_ws_mb: process_ws_mb(),
+        rebuilding: REBUILDING.load(Ordering::Relaxed),
+        last_rebuild: read_last_rebuild(&state.db_path.lock().unwrap().clone()),
+    }
 }
 
 #[tauri::command]
@@ -709,12 +797,15 @@ fn index_status(state: State<'_, AppState>, listening: State<'_, Listening>) -> 
             }
         }
     }
+    let db_path = state.db_path.lock().unwrap().clone();
     IndexStatus {
         indexed: state.idx.read().unwrap().entries.len(),
         db_rows,
         volume: state.volume.lock().unwrap().clone(),
         listening: listening.0.load(Ordering::Relaxed),
         volumes: vol_status,
+        process_ws_mb: process_ws_mb(),
+        last_rebuild: read_last_rebuild(&db_path),
     }
 }
 
@@ -1560,9 +1651,23 @@ fn rebuild_index(app: AppHandle, state: State<'_, AppState>) -> Result<String, S
         }
         app_log(&format!("rebuild: db replaced={replaced}, total {:.1}s", t0.elapsed().as_secs_f64()));
         let secs = t0.elapsed().as_secs_f64();
+        // 上次建库元信息落盘（done 事件发出前写，前端事件与轮询两路都拿得到）
+        let info = LastRebuildInfo {
+            count: grand,
+            seconds: secs,
+            route: route_used.clone(),
+            finished_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        };
+        let _ = std::fs::write(
+            format!("{db_path}.lastbuild.json"),
+            serde_json::to_string(&info).unwrap_or_default(),
+        );
         emit_ok(
             "fs://rebuild-done",
-            serde_json::json!({ "count": grand, "seconds": secs, "route": route_used }),
+            serde_json::json!({ "count": info.count, "seconds": info.seconds, "route": info.route }),
         );
         app_log("rebuild: done event emitted");
     });
@@ -1932,6 +2037,7 @@ fn main() {
     boot_idx.set_pinyin(pinyin_enabled());
     let state = AppState {
         idx: RwLock::new(boot_idx),
+        tagdb: tags::TagDb::load(&data_dir_local()),
         store: Mutex::new(None),
         volumes: Mutex::new(Vec::new()),
         volume: Mutex::new(volume.clone()),
@@ -1978,7 +2084,13 @@ fn main() {
             rename_path,
             dedupe_scan,
             dedupe_link_group,
-            usn_diagnose
+            usn_diagnose,
+            index_status_lite,
+            tags::tags_set,
+            tags::tags_get,
+            tags::tags_all,
+            tags::favorites_set,
+            tags::favorites_get
         ])
         .setup(move |app| {
             // 单实例守卫：防止双实例并发（DB 文件锁竞争 / 建库互相覆盖）。

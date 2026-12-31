@@ -2,6 +2,9 @@
   <div class="h-full flex flex-col p-4 gap-3 overflow-hidden">
     <!-- 过滤器条：类型过滤真实生效（前端对已返回结果过滤） -->
     <div class="flex items-center gap-2">
+      <el-select v-model="tagFilter" size="small" class="w-32" clearable placeholder="标签">
+        <el-option v-for="t in allTags" :key="t" :label="t" :value="t" />
+      </el-select>
       <el-select v-model="extFilter" size="small" class="w-28" clearable placeholder="类型">
         <el-option v-for="e in ['docx', 'pdf', 'xlsx', 'html', '全部']" :key="e" :label="e" :value="e" />
       </el-select>
@@ -31,6 +34,7 @@
               <Document v-else />
             </el-icon>
             <span class="text-ellipsis" v-html="highlight(row.name)"></span>
+          <el-tag v-for="t in rowTags(row)" :key="t" size="small" effect="plain" class="ml-1">{{ t }}</el-tag>
           </div>
         </template>
       </el-table-column>
@@ -88,6 +92,14 @@ import { api, events, type FsChange, type Hit } from '../api'
 const props = defineProps<{ query: string }>()
 
 const extFilter = ref('')
+const tagFilter = ref('')
+const allTags = ref<string[]>([])
+const tagMap = ref<Record<string, string[]>>({})
+
+function rowTags(row: { frn: string }): string[] {
+  const t = tagMap.value[row.frn] ?? []
+  return t
+}
 // FR-13 批量操作
 const selected = ref<Hit[]>([])
 const batchRunning = ref(false)
@@ -180,7 +192,11 @@ async function doSearch(q: string) {
 
 // 类型过滤：目录不算任何扩展名（选类型时只显示该类型文件）
 const filteredRows = computed(() => {
-  if (!extFilter.value || extFilter.value === '全部') return rows.value
+  const wantTag = tagFilter.value
+  if ((!extFilter.value || extFilter.value === '全部') && !wantTag) return rows.value
+  if (wantTag && (!extFilter.value || extFilter.value === '全部')) {
+    return rows.value.filter((r) => (tagMap.value[r.frn] ?? []).includes(wantTag))
+  }
   const e = extFilter.value.toLowerCase()
   return rows.value.filter((r) => !r.is_dir && extOf(r.name) === e)
 })
@@ -298,6 +314,13 @@ onUnmounted(() => {
   window.removeEventListener('keydown', onKey)
 })
 
+api.tagsAll().then((items) => {
+  const m: Record<string, string[]> = {}
+  for (const it of items) m[it.frn] = it.tags
+  tagMap.value = m
+  allTags.value = [...new Set(Object.values(m).flat())].sort()
+}).catch(() => {})
+
 const ctxMenuItems = computed(() => {
   const row = ctx.value?.row
   if (!row) return []
@@ -312,6 +335,26 @@ const ctxMenuItems = computed(() => {
         } catch (e) {
           ElMessage.error(String(e))
         }
+      },
+    },
+    {
+      label: '设置标签…',
+      danger: false,
+      run: async () => {
+        closeCtx()
+        const cur = tagMap.value[row.frn] ?? []
+        try {
+          const res = await ElMessageBox.prompt('多个标签用逗号分隔', `标签 — ${row.name}`, {
+            confirmButtonText: '保存',
+            cancelButtonText: '取消',
+            inputValue: cur.join(','),
+          })
+          const tags = String(res.value || '').split(/[,，]/).map((s) => s.trim()).filter(Boolean)
+          await api.tagsSet(row.frn, tags)
+          if (tags.length) tagMap.value[row.frn] = tags; else delete tagMap.value[row.frn]
+          allTags.value = [...new Set(Object.values(tagMap.value).flat())].sort()
+          ElMessage.success('标签已保存')
+        } catch { /* cancelled */ }
       },
     },
     {

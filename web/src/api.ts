@@ -59,6 +59,21 @@ export interface IndexStatus {
   volumes: VolStatus[];
 }
 
+export interface LastRebuildInfo {
+  count: number;
+  seconds: number;
+  route: string;
+  finished_at: number; // unix 秒
+}
+
+export interface IndexStatusLite {
+  indexed: number;
+  listening: boolean;
+  process_ws_mb: number;
+  rebuilding: boolean;
+  last_rebuild: LastRebuildInfo | null;
+}
+
 export type FsChange =
   | { Created: { frn: number; parent: number; name: string; is_dir: boolean } }
   | { Deleted: { frn: number; parent: number; name: string; is_dir: boolean } }
@@ -75,6 +90,7 @@ export const api = {
   resolvePathChain: (path: string) =>
     invoke<{ frn: string; name: string }[]>("resolve_path_chain", { path }),
   status: () => invoke<IndexStatus>("index_status"),
+  statusLite: () => invoke<IndexStatusLite>("index_status_lite"),
   rebuild: () => invoke<string>("rebuild_index"),
   excludesGet: () => invoke<string[]>("excludes_get"),
   excludesSet: (rules: string[]) => invoke<number>("excludes_set", { rules }),
@@ -112,6 +128,11 @@ export const api = {
   dedupeLinkGroup: (keep: DupPathDto, dups: DupPathDto[]) =>
     invoke<{ linked: string[]; failed: [string, string][] }>("dedupe_link_group", { keep, dups }),
   usnDiagnose: () => invoke<UsnDiagnosis>("usn_diagnose"),
+  tagsSet: (frn: string, tags: string[]) => invoke<void>("tags_set", { frn, tags }),
+  tagsGet: (frn: string) => invoke<string[]>("tags_get", { frn }),
+  tagsAll: () => invoke<{ frn: string; tags: string[] }[]>("tags_all"),
+  favoritesSet: (paths: string[]) => invoke<void>("favorites_set", { paths }),
+  favoritesGet: () => invoke<string[]>("favorites_get"),
 }
 
 export interface UsnProbe {
